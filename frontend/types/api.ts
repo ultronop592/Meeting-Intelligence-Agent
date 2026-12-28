@@ -71,6 +71,12 @@ export type NodeTiming = {
   duration_ms: number | null;
 };
 
+export type JobProgressInfo = {
+  stage?: string;
+  chunk?: number;
+  total_chunks?: number;
+};
+
 export type MeetingProcessingStatusResponse = {
   status: JobStatus;
   completed_nodes: string[];
@@ -80,6 +86,7 @@ export type MeetingProcessingStatusResponse = {
   completed_at?: string | null;
   duration_ms?: number | null;
   node_timings?: Record<string, NodeTiming>;
+  progress?: JobProgressInfo;
   title?: string | null;
   short_summary?: string | null;
   action_items_count?: number;

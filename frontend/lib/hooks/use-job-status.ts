@@ -78,6 +78,15 @@ export function useJobStatus(jobId: string | null) {
               ? Array.from(new Set([...old.completed_nodes, ...data.completed_nodes]))
               : old.completed_nodes;
 
+            const rawProgress =
+              data.stage || data.chunk != null || data.total_chunks != null
+                ? {
+                    stage: data.stage ?? old.progress?.stage,
+                    chunk: data.chunk ?? old.progress?.chunk,
+                    total_chunks: data.total_chunks ?? old.progress?.total_chunks,
+                  }
+                : data.node_timings?._progress ?? old.progress;
+
             return {
               ...old,
               ...data,
@@ -88,6 +97,7 @@ export function useJobStatus(jobId: string | null) {
               short_summary: data.short_summary ?? old.short_summary,
               duration_ms: data.duration_ms ?? old.duration_ms,
               errors: data.errors || old.errors,
+              progress: rawProgress,
             };
           }
         );
