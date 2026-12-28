@@ -65,8 +65,20 @@ interface PipelineTrackerProps {
   status?: string;
   isRealtime?: boolean;
   durationMs?: number | null;
-  nodeTimings?: Record<string, { duration_ms?: number | null }>;
+  nodeTimings?: Record<string, { duration_ms?: number | null; stage?: string; chunk?: number; total_chunks?: number }>;
+  progress?: { stage?: string; chunk?: number; total_chunks?: number };
 }
+
+const STAGE_LABELS: Record<string, string> = {
+  downloading: "Downloading media",
+  extracting_audio: "Extracting audio",
+  transcribing: "Transcribing",
+  transcribe_audio: "Transcribing",
+  extract_information: "Extracting items",
+  verify_extractions: "Verifying citations",
+  generate_summary: "Generating summary",
+  save_to_database: "Saving & indexing",
+};
 
 export function PipelineTracker({
   completedNodes = [],
@@ -74,7 +86,14 @@ export function PipelineTracker({
   isRealtime = false,
   durationMs,
   nodeTimings = {},
+  progress,
 }: PipelineTrackerProps) {
+  const progressMeta = progress || (nodeTimings?._progress as { stage?: string; chunk?: number; total_chunks?: number } | undefined);
+  const stageLabel = progressMeta?.stage ? (STAGE_LABELS[progressMeta.stage] || progressMeta.stage) : null;
+  const chunkText =
+    progressMeta?.chunk != null && progressMeta?.total_chunks
+      ? `${progressMeta.chunk}/${progressMeta.total_chunks}`
+      : null;
   // Determine each node's state
   const getNodeState = (node: PipelineNodeInfo, index: number): PipelineNodeState => {
     const isCompleted = node.aliases.some((alias) => completedNodes.includes(alias));
@@ -151,7 +170,20 @@ export function PipelineTracker({
       {/* Progress Bar */}
       <div className="mt-4 mb-5">
         <div className="flex items-center justify-between text-xs text-text-tertiary mb-1.5">
-          <span className="font-medium">Pipeline Progress</span>
+          <span className="font-medium">
+            {stageLabel ? (
+              <>
+                Stage: <span className="text-foreground font-semibold">{stageLabel}</span>
+                {chunkText ? (
+                  <span className="ml-2 rounded-full bg-accent/15 px-2 py-0.5 text-[11px] font-semibold text-accent">
+                    Chunk {chunkText}
+                  </span>
+                ) : null}
+              </>
+            ) : (
+              "Pipeline Progress"
+            )}
+          </span>
           <span className="font-semibold text-foreground">{progressPercent}%</span>
         </div>
         <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-2">
@@ -204,7 +236,8 @@ export function PipelineTracker({
                     </span>
                   ) : state === "running" ? (
                     <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-accent animate-pulse">
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" /> Active
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />{" "}
+                      {node.id === "transcribe_audio" && chunkText ? `Active (${chunkText})` : "Active"}
                     </span>
                   ) : state === "failed" ? (
                     <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-rose-500">

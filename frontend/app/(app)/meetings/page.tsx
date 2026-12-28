@@ -272,8 +272,15 @@ export default function MeetingsPage() {
       <div className="grid gap-4 lg:grid-cols-[1.2fr_2fr]">
         {captureMode === "upload" ? (
           <UploadDropzone
-            onUpload={(file, onProgress, signal) =>
-              uploadMutation.mutateAsync({ file, onProgress, signal })
+            onUpload={(file, onProgress, signal, options) =>
+              uploadMutation.mutateAsync({
+                file,
+                onProgress,
+                signal,
+                keepOriginalVideo: options?.keepOriginalVideo,
+                onStageChange: options?.onStageChange,
+                onPrepProgress: options?.onPrepProgress,
+              })
             }
             disabled={uploadMutation.isPending}
             maxSizeMb={1024}
@@ -337,6 +344,7 @@ export default function MeetingsPage() {
           isRealtime={jobStatus.isRealtime}
           durationMs={jobStatus.data?.duration_ms ?? elapsedMs}
           nodeTimings={jobStatus.data?.node_timings}
+          progress={jobStatus.data?.progress}
         />
       )}
 
