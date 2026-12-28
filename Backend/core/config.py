@@ -111,6 +111,7 @@ class Settings(BaseSettings):
     audio_chunk_duration_seconds:       int   = 600
     audio_chunk_silence_window_seconds: int   = 30
     transcription_concurrency:          int   = 4
+    whisper_max_retries:                int   = 5
 
     # --- Speaker Diarization (optional) --------------------------------------
     # Identifies WHO spoke WHEN and labels the transcript:
