@@ -11,6 +11,8 @@
     "test:watch": "vitest"
   },
   "dependencies": {
+    "@ffmpeg/ffmpeg": "^0.13.0",
+    "@ffmpeg/util": "^0.13.0",
     "@tanstack/query-sync-storage-persister": "^5.97.0",
     "@tanstack/react-query": "^5.83.1",
     "@tanstack/react-query-persist-client": "^5.97.0",
