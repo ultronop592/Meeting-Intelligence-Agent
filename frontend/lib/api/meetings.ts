@@ -29,6 +29,7 @@ import type {
   LiveChunkTranscriptionResponse,
 } from "@/types/api";
 import { apiRequest } from "@/lib/api/client";
+import { prepareUploadFile, type PrepareUploadOptions } from "@/lib/audio-extractor";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000";
 
@@ -158,16 +159,28 @@ function uploadToS3WithProgress(
 }
 
 async function uploadAudioDirectOrFallback(
-  file: File,
+  rawFile: File,
   onProgress?: (percent: number) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: Omit<PrepareUploadOptions, "signal">
 ): Promise<UploadAudioResult> {
+  const prepared = await prepareUploadFile(rawFile, {
+    ...options,
+    signal,
+  });
+  const file = prepared.file;
+
+  options?.onStageChange?.("uploading");
+  const uploadStartMs = performance.now();
+
   // ─── Stage 1: TUS resumable upload (browser → Supabase, no backend proxy) ───
   // Supports large file sizes (tested up to 1 GB configured maximum).
   // Automatically resumes on reconnect; uses 6 MB chunks.
   try {
     const { tusUploadToSupabase } = await import("@/lib/api/tus-upload");
     const result = await tusUploadToSupabase(file, onProgress, signal);
+    const uploadSeconds = Number(((performance.now() - uploadStartMs) / 1000).toFixed(2));
+    console.info(`[Upload] TUS completed ${result.filename} (${result.size_mb} MB) in ${uploadSeconds}s`);
     return {
       filename: result.filename,
       storage_key: result.storage_key,
@@ -186,13 +199,14 @@ async function uploadAudioDirectOrFallback(
 
   // ─── Stage 2: Presigned S3 PUT URL (direct, single PUT, ≤ ~50 MB on Supabase) ───
   try {
+    const contentType = file.type || "application/octet-stream";
     const presignedInfo = await apiRequest<PresignedUploadResponse>(
       "/meeting/presigned-upload-url",
       {
         method: "POST",
         body: JSON.stringify({
           filename: file.name,
-          content_type: file.type || "application/octet-stream",
+          content_type: contentType,
         }),
       }
     );
@@ -201,16 +215,19 @@ async function uploadAudioDirectOrFallback(
       await uploadToS3WithProgress(
         presignedInfo.presigned_url,
         file,
-        presignedInfo.content_type || file.type || "application/octet-stream",
+        presignedInfo.content_type || contentType,
         onProgress,
         signal
       );
+      const uploadSeconds = Number(((performance.now() - uploadStartMs) / 1000).toFixed(2));
+      const sizeMb = Number((file.size / (1024 * 1024)).toFixed(2));
+      console.info(`[Upload] Presigned PUT completed ${file.name} (${sizeMb} MB) in ${uploadSeconds}s`);
 
       return {
         filename: file.name,
         storage_key: presignedInfo.storage_key,
         size_bytes: file.size,
-        size_mb: Number((file.size / (1024 * 1024)).toFixed(2)),
+        size_mb: sizeMb,
       };
     }
   } catch (err) {
@@ -226,6 +243,8 @@ async function uploadAudioDirectOrFallback(
   // ─── Stage 3: Legacy server-proxy upload (multipart via FastAPI) ───
   // Only used when cloud storage is not configured (local dev / self-hosted).
   const upload = await uploadAudioWithProgress(file, onProgress, signal);
+  const uploadSeconds = Number(((performance.now() - uploadStartMs) / 1000).toFixed(2));
+  console.info(`[Upload] Server upload completed ${upload.filename} (${upload.size_mb} MB) in ${uploadSeconds}s`);
   return {
     filename: upload.filename,
     stored_filename: upload.stored_filename,
@@ -258,8 +277,9 @@ export const meetingApi = {
   uploadAudio: (
     file: File,
     onProgress?: (percent: number) => void,
-    signal?: AbortSignal
-  ) => uploadAudioDirectOrFallback(file, onProgress, signal),
+    signal?: AbortSignal,
+    options?: Omit<PrepareUploadOptions, "signal">
+  ) => uploadAudioDirectOrFallback(file, onProgress, signal, options),
 
   processMeeting: (payload: ProcessMeetingRequest) => {
     processMeetingSchema.parse(payload);
