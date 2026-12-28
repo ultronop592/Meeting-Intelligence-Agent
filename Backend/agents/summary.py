@@ -1,5 +1,6 @@
 import json
 import logging
+import time
 
 from groq import APIConnectionError, APIError, APITimeoutError, Groq, RateLimitError
 from langsmith import traceable
@@ -91,6 +92,7 @@ def generate_summary(state: AgentState) -> dict:
         groq_client = Groq(api_key=settings.groq_api_key)
         system_prompt = _get_system_prompt()
         user_msg = _build_user_message(state)
+        sum_t0 = time.perf_counter()
         raw_json, model_used = execute_with_llm_fallback(
             lambda model: _call_summary_llm(
                 groq_client,
@@ -101,6 +103,8 @@ def generate_summary(state: AgentState) -> dict:
             primary_model=selected_model,
             fallback_model=settings.llm_fast_model,
         )
+        sum_elapsed = round(time.perf_counter() - sum_t0, 3)
+        logger.info("Summary LLM completed in %.2fs (model=%s)", sum_elapsed, model_used)
         if not raw_json:
             return {"errors": state.errors + ["Groq returned an empty summary response"]}
 

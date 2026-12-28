@@ -137,12 +137,18 @@ async def upload_audio(request: Request, file: UploadFile = File(...), current_u
     storage_key = f"audio/{user_folder}/{unique_name}" if is_s3 else unique_name
     content_type = file.content_type or mimetypes.guess_type(file.filename or "")[0] or "application/octet-stream"
 
+    upload_t0 = time.perf_counter()
     try:
         saved_key, size_bytes = await storage_service.stream_upload(
             file_obj=file,
             storage_key=storage_key,
             content_type=content_type,
             max_size_bytes=settings.max_upload_size_bytes,
+        )
+        upload_s = round(time.perf_counter() - upload_t0, 3)
+        logger.info(
+            "Upload completed in %.2fs | %.2f MB | file=%s",
+            upload_s, size_bytes / (1024 * 1024), file.filename,
         )
     except ValueError as val_err:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
@@ -339,14 +345,23 @@ async def _process_job(job_id: str, payload: ProcessMeetingRequest, user_id: str
 
         # If audio was uploaded directly to cloud storage, download it to temp disk for Whisper/FFmpeg
         if storage_key_to_use and (not audio_path_to_use or not os.path.exists(audio_path_to_use)):
+            from db.database import update_job_progress
+            await update_job_progress(job_id, "downloading")
+            dl_t0 = time.perf_counter()
             os.makedirs(settings.upload_dir, exist_ok=True)
             local_temp_path = os.path.join(
                 settings.upload_dir,
                 f"s3_temp_{uuid.uuid4().hex[:8]}_{payload.audio_filename}",
             )
             download_ok = await storage_service.download_file(storage_key_to_use, local_temp_path)
+            dl_s = round(time.perf_counter() - dl_t0, 3)
             if not download_ok or not os.path.exists(local_temp_path):
                 raise RuntimeError(f"Failed to retrieve audio from object storage: {storage_key_to_use}")
+            logger.info(
+                "Download from object storage completed in %.2fs | key=%s",
+                dl_s, storage_key_to_use,
+            )
+            await update_job_progress(job_id, "extracting_audio", timing_key="download_seconds", duration_s=dl_s)
             audio_path_to_use = local_temp_path
 
         phase_start = time.perf_counter()

@@ -242,6 +242,7 @@ def _make_tracked_node(node_name: str, node_fn):
                             ws_manager.broadcast(state.job_id, {
                                 "event": "node_started",
                                 "node": node_name,
+                                "stage": node_name,
                                 "job_id": state.job_id,
                                 "completed_nodes": list(state.completed_nodes or []),
                             }),
@@ -251,6 +252,7 @@ def _make_tracked_node(node_name: str, node_fn):
                     pass
             res = node_fn(state)
             duration = round((time.time() - t0) * 1000)
+            logger.info("Pipeline node '%s' completed in %.2fs", node_name, duration / 1000.0)
             completed = list(state.completed_nodes or [])
             if node_name not in completed:
                 completed.append(node_name)
