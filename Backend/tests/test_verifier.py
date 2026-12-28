@@ -130,3 +130,76 @@ def test_verify_extractions_programmatic_grounding():
     assert summary["verified_action_items"] == 1
     assert summary["flagged_action_items"] == 1
     assert summary["verified_decisions"] == 1
+
+
+def test_verify_extractions_long_transcript_end_item_supported_in_later_section(monkeypatch):
+    """Items near the end of a >18k char transcript are verified across overlapping sections."""
+    import json
+    from unittest.mock import patch
+    from agents.verifier import verify_extractions
+    from models.schemas import ActionItem, AgentState, Decision, ExtractionOutput, Priority
+
+    monkeypatch.setenv("VERIFIER_SECTION_CHARS", "500")
+    monkeypatch.setenv("VERIFIER_SECTION_OVERLAP", "100")
+
+    filler = "We reviewed general sprint metrics and backlog status. " * 25  # > 1200 chars
+    end_quote = "Alice will deploy the hotfix to production by Friday."
+    long_transcript = f"{filler}\nAlice: {end_quote}"
+
+    state = AgentState(
+        transcript=long_transcript,
+        extraction=ExtractionOutput(
+            action_items=[
+                ActionItem(
+                    description="Deploy hotfix to production",
+                    owner="Alice",
+                    due_date="Friday",
+                    priority=Priority.high,
+                )
+            ],
+            decisions=[
+                Decision(description="Release hotfix on Friday", context="Urgent fix")
+            ],
+            participants=["Alice"],
+            key_topics=["Release"],
+        ),
+    )
+
+    section_calls = []
+
+    def fake_verifier_llm(client, system_prompt, user_content, model):
+        section_calls.append(user_content)
+        if end_quote in user_content:
+            return json.dumps({
+                "action_items_verification": [{
+                    "index": 0,
+                    "supported": True,
+                    "quote": end_quote,
+                    "speaker": "Alice",
+                    "timestamp": "55:10",
+                    "reasoning": "Found in final section.",
+                }],
+                "decisions_verification": [{
+                    "index": 0,
+                    "supported": True,
+                    "quote": end_quote,
+                    "speaker": "Alice",
+                    "timestamp": "55:10",
+                    "reasoning": "Found in final section.",
+                }],
+            })
+        return json.dumps({
+            "action_items_verification": [{"index": 0, "supported": False}],
+            "decisions_verification": [{"index": 0, "supported": False}],
+        })
+
+    with patch("agents.verifier._call_verifier_llm", side_effect=fake_verifier_llm):
+        result = verify_extractions(state)
+
+    assert len(section_calls) >= 3
+    verified_item = result["extraction"].action_items[0]
+    assert verified_item.needs_review is False
+    assert verified_item.evidence_quote == end_quote
+    assert result["verification_summary"]["verified_action_items"] == 1
+    assert result["verification_summary"]["verified_decisions"] == 1
+
