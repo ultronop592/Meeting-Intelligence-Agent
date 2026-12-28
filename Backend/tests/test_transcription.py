@@ -409,3 +409,274 @@ def test_transcribe_audio_chunk_handles_exception_gracefully():
     assert result == ""
 
 
+# =============================================================================
+# Task 1: Extract speech MP3 first, -c:a copy chunking, skip completed chunks
+# =============================================================================
+
+def test_extract_speech_mp3_success_and_command_flags(tmp_path):
+    """_extract_speech_mp3 runs ffmpeg -vn -ac 1 -ar 16000 -c:a libmp3lame -b:a 32k."""
+    from agents.transcription import _extract_speech_mp3
+
+    video = tmp_path / "meeting.mp4"
+    video.write_bytes(b"fake-video-bytes" * 100)
+    out_dir = str(tmp_path / "speech_out")
+    os.makedirs(out_dir)
+
+    captured_cmds = []
+
+    def fake_run(cmd, **kwargs):
+        captured_cmds.append(cmd)
+        (Path(out_dir) / "speech.mp3").write_bytes(b"compact-mp3")
+        res = MagicMock()
+        res.returncode = 0
+        res.stderr = ""
+        return res
+
+    with patch("agents.transcription._ffmpeg_available", return_value=True), \
+         patch("agents.transcription.subprocess.run", side_effect=fake_run):
+        working, ok, elapsed = _extract_speech_mp3(video, out_dir)
+
+    assert ok is True
+    assert working == Path(out_dir) / "speech.mp3"
+    assert elapsed >= 0.0
+    assert len(captured_cmds) == 1
+    cmd = captured_cmds[0]
+    assert "-vn" in cmd
+    assert "-ac" in cmd and cmd[cmd.index("-ac") + 1] == "1"
+    assert "-ar" in cmd and cmd[cmd.index("-ar") + 1] == "16000"
+    assert "-c:a" in cmd and cmd[cmd.index("-c:a") + 1] == "libmp3lame"
+    assert "-b:a" in cmd and cmd[cmd.index("-b:a") + 1] == "32k"
+
+
+def test_extract_speech_mp3_falls_back_on_failure(tmp_path):
+    """If ffmpeg fails, _extract_speech_mp3 returns the original input path and cleans up partial file."""
+    from agents.transcription import _extract_speech_mp3
+
+    video = tmp_path / "meeting.mp4"
+    video.write_bytes(b"fake-video-bytes")
+    out_dir = str(tmp_path / "speech_fail")
+    os.makedirs(out_dir)
+
+    def fake_run(cmd, **kwargs):
+        (Path(out_dir) / "speech.mp3").write_bytes(b"")  # partial empty file
+        res = MagicMock()
+        res.returncode = 1
+        res.stderr = "Conversion error"
+        return res
+
+    with patch("agents.transcription._ffmpeg_available", return_value=True), \
+         patch("agents.transcription.subprocess.run", side_effect=fake_run):
+        working, ok, _ = _extract_speech_mp3(video, out_dir)
+
+    assert ok is False
+    assert working == video
+    assert not (Path(out_dir) / "speech.mp3").exists()
+
+
+def test_split_audio_uses_copy_codec_for_speech_mp3(tmp_path):
+    """Chunking an already-extracted speech.mp3 uses -c:a copy instead of re-encoding."""
+    speech_mp3 = tmp_path / "speech.mp3"
+    speech_mp3.write_bytes(b"mp3-data")
+    chunk_dir = str(tmp_path / "chunks")
+    os.makedirs(chunk_dir)
+    (Path(chunk_dir) / "chunk_000.mp3").write_bytes(b"c0")
+
+    captured_cmds = []
+
+    def fake_run(cmd, **kwargs):
+        captured_cmds.append(cmd)
+        res = MagicMock()
+        res.returncode = 0
+        res.stderr = ""
+        return res
+
+    with patch("agents.transcription._get_audio_duration_seconds", return_value=0.0), \
+         patch("agents.transcription._detect_silence_intervals", return_value=[]), \
+         patch("agents.transcription.subprocess.run", side_effect=fake_run):
+        chunks = _split_audio_with_ffmpeg(speech_mp3, chunk_dir, copy_codec=True)
+
+    assert len(chunks) == 1
+    segment_cmd = captured_cmds[0]
+    assert "-c:a" in segment_cmd and segment_cmd[segment_cmd.index("-c:a") + 1] == "copy"
+    assert "libmp3lame" not in segment_cmd
+
+
+def test_transcribe_in_chunks_skips_already_completed_chunks(tmp_path):
+    """Chunks present in completed_chunks are not re-sent to Whisper API."""
+    audio_path = tmp_path / "speech.mp3"
+    audio_path.write_bytes(b"x")
+
+    c0 = tmp_path / "chunk_000.mp3"
+    c1 = tmp_path / "chunk_001.mp3"
+    c0.write_bytes(b"0")
+    c1.write_bytes(b"1")
+
+    mock_client = MagicMock()
+    completed = {
+        0: {"plain": ["Already transcribed chunk zero."], "timed": [], "words": []}
+    }
+
+    with patch("agents.transcription._ffmpeg_available", return_value=True), \
+         patch("agents.transcription._split_audio_with_ffmpeg", return_value=[c0, c1]), \
+         patch("agents.transcription._call_whisper_api", return_value="Newly transcribed chunk one.") as mock_api:
+        plain, _ = _transcribe_in_chunks(
+            mock_client,
+            audio_path,
+            want_timed=False,
+            completed_chunks=completed,
+        )
+
+    assert mock_api.call_count == 1
+    assert mock_api.call_args[0][1] == c1
+    assert "Already transcribed chunk zero." in plain
+    assert "Newly transcribed chunk one." in plain
+
+
+def test_transcribe_audio_cleans_up_temp_speech_dir(tmp_path):
+    """transcribe_audio uses extracted speech.mp3 and deletes temp dir afterwards."""
+    video = tmp_path / "standup.mp4"
+    video.write_bytes(b"video-data")
+    created_dirs = []
+    real_tempdir = __import__("tempfile").TemporaryDirectory
+
+    class SpyTempDir(real_tempdir):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created_dirs.append(self.name)
+
+    def fake_extract(input_path, out_dir):
+        sp = Path(out_dir) / "speech.mp3"
+        sp.write_bytes(b"mp3-bytes")
+        return sp, True, 0.05
+
+    state = AgentState(audio_file_path=str(video), audio_filename="standup.mp4")
+
+    with patch("agents.transcription.tempfile.TemporaryDirectory", SpyTempDir), \
+         patch("agents.transcription._extract_speech_mp3", side_effect=fake_extract), \
+         patch("agents.transcription._try_diarize", return_value=[]), \
+         patch("agents.transcription._call_whisper_verbose", return_value=[{"text": "Hello team.", "start": 0.0, "end": 1.0}]):
+        result = transcribe_audio(state)
+
+    assert result["transcript"] == "Hello team."
+    assert len(created_dirs) == 1
+    assert not os.path.exists(created_dirs[0])
+
+
+# =============================================================================
+# Task 3: Reliable transcription (VerboseTranscriptionResult, 429 retry-after,
+#         env concurrency, chunk checkpoint persistence)
+# =============================================================================
+
+def test_verbose_transcription_result_is_unwrapped_class():
+    """VerboseTranscriptionResult must not have tenacity .retry attribute."""
+    from agents.transcription import VerboseTranscriptionResult
+
+    assert isinstance(VerboseTranscriptionResult, type)
+    assert not hasattr(VerboseTranscriptionResult, "retry")
+    res = VerboseTranscriptionResult([{"text": "hi", "start": 0.0, "end": 1.0}], [{"word": "hi", "start": 0.0, "end": 1.0}])
+    assert len(res) == 1
+    assert res.words == [{"word": "hi", "start": 0.0, "end": 1.0}]
+
+
+def test_rate_limit_429_respects_retry_after_and_max_attempts():
+    """On 429 RateLimitError, _call_with_retry_after sleeps for Retry-After and stops at max_attempts."""
+    import httpx
+    from groq import RateLimitError
+    from agents.transcription import _call_with_retry_after
+
+    req = httpx.Request("POST", "https://api.groq.com/openai/v1/audio/transcriptions")
+    resp = httpx.Response(429, headers={"retry-after": "3.5"}, request=req)
+    err = RateLimitError("rate limited", response=resp, body=None)
+
+    call_count = 0
+
+    def flaky():
+        nonlocal call_count
+        call_count += 1
+        if call_count < 3:
+            raise err
+        return "ok"
+
+    sleep_calls = []
+    with patch("agents.transcription.time.sleep", side_effect=lambda s: sleep_calls.append(s)):
+        out = _call_with_retry_after(flaky, max_attempts=4)
+
+    assert out == "ok"
+    assert call_count == 3
+    assert sleep_calls == [3.5, 3.5]
+
+    # Exhausting max_attempts re-raises RateLimitError
+    always_fail = MagicMock(side_effect=err)
+    sleep_calls.clear()
+    with patch("agents.transcription.time.sleep", side_effect=lambda s: sleep_calls.append(s)):
+        with pytest.raises(RateLimitError):
+            _call_with_retry_after(always_fail, max_attempts=2)
+    assert always_fail.call_count == 2
+    assert sleep_calls == [3.5]
+
+
+def test_transcription_concurrency_configurable_from_env(tmp_path, monkeypatch):
+    """TRANSCRIPTION_CONCURRENCY env var sets ThreadPoolExecutor max_workers."""
+    monkeypatch.setenv("TRANSCRIPTION_CONCURRENCY", "2")
+    audio_path = tmp_path / "speech.mp3"
+    audio_path.write_bytes(b"x")
+    chunks = [tmp_path / f"chunk_{i:03d}.mp3" for i in range(4)]
+    for c in chunks:
+        c.write_bytes(b"c")
+
+    captured_workers = []
+    real_pool = __import__("concurrent.futures").futures.ThreadPoolExecutor
+
+    class SpyPool(real_pool):
+        def __init__(self, max_workers=None, *args, **kwargs):
+            captured_workers.append(max_workers)
+            super().__init__(max_workers=max_workers, *args, **kwargs)
+
+    with patch("agents.transcription._ffmpeg_available", return_value=True), \
+         patch("agents.transcription._split_audio_with_ffmpeg", return_value=chunks), \
+         patch("agents.transcription._call_whisper_api", return_value="chunk text"), \
+         patch("agents.transcription.concurrent.futures.ThreadPoolExecutor", SpyPool):
+        _transcribe_in_chunks(MagicMock(), audio_path, want_timed=False)
+
+    assert captured_workers == [2]
+
+
+def test_transcribe_audio_resumes_from_checkpoint_chunk_transcripts(tmp_path):
+    """A retried job with checkpoint_state['chunk_transcripts'] skips already-done chunks."""
+    audio_path = tmp_path / "big_meeting.mp3"
+    audio_path.write_bytes(b"audio-bytes")
+    c0 = tmp_path / "chunk_000.mp3"
+    c1 = tmp_path / "chunk_001.mp3"
+    c0.write_bytes(b"0")
+    c1.write_bytes(b"1")
+
+    state = AgentState(
+        audio_file_path=str(audio_path),
+        audio_filename="big_meeting.mp3",
+        checkpoint_state={
+            "chunk_transcripts": {
+                "0": {
+                    "plain": ["Chunk zero already finished."],
+                    "timed": [{"text": "Chunk zero already finished.", "start": 0.0, "end": 5.0}],
+                    "words": [],
+                }
+            }
+        },
+    )
+
+    with patch("agents.transcription._extract_speech_mp3", return_value=(audio_path, True, 0.1)), \
+         patch("agents.transcription._try_diarize", return_value=[]), \
+         patch("agents.transcription.MAX_GROQ_TRANSCRIPTION_BYTES", 1), \
+         patch("agents.transcription._ffmpeg_available", return_value=True), \
+         patch("agents.transcription._split_audio_with_ffmpeg", return_value=[c0, c1]), \
+         patch("agents.transcription._call_whisper_verbose", return_value=[{"text": "Chunk one new.", "start": 0.0, "end": 4.0}]) as mock_verbose:
+        result = transcribe_audio(state)
+
+    assert mock_verbose.call_count == 1
+    assert mock_verbose.call_args[0][1] == c1
+    assert "Chunk zero already finished." in result["transcript"]
+    assert "Chunk one new." in result["transcript"]
+
+
+
+
