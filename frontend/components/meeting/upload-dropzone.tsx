@@ -5,12 +5,20 @@ import { UploadCloud } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { toUserErrorMessage } from "@/lib/api/client";
+import type { PrepareStage } from "@/lib/audio-extractor";
+
+export type UploadDropzoneOptions = {
+  keepOriginalVideo: boolean;
+  onStageChange: (stage: PrepareStage) => void;
+  onPrepProgress: (percent: number) => void;
+};
 
 type UploadDropzoneProps = {
   onUpload: (
     file: File,
     onProgress: (percent: number) => void,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: UploadDropzoneOptions
   ) => Promise<unknown>;
   disabled?: boolean;
   maxSizeMb?: number;
@@ -35,6 +43,9 @@ export function UploadDropzone({
 }: UploadDropzoneProps) {
   const [isDragging, setIsDragging] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [prepProgress, setPrepProgress] = useState(0);
+  const [stage, setStage] = useState<"idle" | "preparing" | "uploading" | "done">("idle");
+  const [keepOriginalVideo, setKeepOriginalVideo] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [selectedFileName, setSelectedFileName] = useState<string | null>(null);
   const [selectedFileSizeMb, setSelectedFileSizeMb] = useState<number | null>(null);
@@ -42,15 +53,17 @@ export function UploadDropzone({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  const isBusy = progress > 0 && progress < 100;
+  const isBusy = stage === "preparing" || stage === "uploading" || (progress > 0 && progress < 100);
   const maxBytes = maxSizeMb * 1024 * 1024;
+  const activePercent = stage === "preparing" ? prepProgress : progress;
 
   const progressLabel = useMemo(() => {
-    if (progress === 100) return "Complete";
-    if (progress > 0) return `Uploading ${progress}%`;
+    if (stage === "done" || progress === 100) return "Complete";
+    if (stage === "preparing") return `Preparing audio ${prepProgress}%`;
+    if (stage === "uploading" || progress > 0) return `Uploading ${progress}%`;
     if (disabled) return "Upload in progress";
     return "Upload meeting audio";
-  }, [progress, disabled]);
+  }, [stage, prepProgress, progress, disabled]);
 
   const validateFile = (file: File) => {
     const lowerName = file.name.toLowerCase();
@@ -80,18 +93,35 @@ export function UploadDropzone({
     setSelectedFileName(file.name);
     setSelectedFileSizeMb(Number((file.size / (1024 * 1024)).toFixed(2)));
     setProgress(0);
+    setPrepProgress(0);
+    setStage("uploading");
     abortRef.current = new AbortController();
 
     try {
       await onUpload(
         file,
-        (percent) => setProgress(percent),
-        abortRef.current.signal
+        (percent) => {
+          setStage("uploading");
+          setProgress(percent);
+        },
+        abortRef.current.signal,
+        {
+          keepOriginalVideo,
+          onStageChange: (nextStage) => setStage(nextStage),
+          onPrepProgress: (percent) => setPrepProgress(percent),
+        }
       );
+      setStage("done");
       setProgress(100);
-      window.setTimeout(() => setProgress(0), 900);
+      window.setTimeout(() => {
+        setProgress(0);
+        setPrepProgress(0);
+        setStage("idle");
+      }, 900);
     } catch (error) {
       setProgress(0);
+      setPrepProgress(0);
+      setStage("idle");
       if (error instanceof DOMException && error.name === "AbortError") {
         setIsCancelled(true);
         setErrorText("Upload canceled.");
@@ -163,7 +193,7 @@ export function UploadDropzone({
         <div className="h-2 flex-1 rounded-full bg-surface">
           <div
             className="h-2 rounded-full bg-accent transition-all"
-            style={{ width: `${progress}%` }}
+            style={{ width: `${activePercent}%` }}
           />
         </div>
         <Button
@@ -183,6 +213,17 @@ export function UploadDropzone({
           Cancel upload
         </Button>
       </div>
+
+      <label className="flex items-center gap-2 text-xs text-text-secondary cursor-pointer select-none">
+        <input
+          type="checkbox"
+          checked={keepOriginalVideo}
+          disabled={disabled || isBusy}
+          onChange={(event) => setKeepOriginalVideo(event.target.checked)}
+          className="h-3.5 w-3.5 rounded border-border accent-accent"
+        />
+        <span>Keep original video (skip browser audio extraction)</span>
+      </label>
 
       {errorText ? (
         <p
