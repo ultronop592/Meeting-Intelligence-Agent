@@ -558,6 +558,107 @@ async def save_job_checkpoint(
             await s.rollback()
 
 
+async def save_chunk_checkpoint(
+    job_id: str,
+    chunk_idx: int,
+    chunk_payload: dict[str, Any],
+    total_chunks: int,
+    stage: str = "transcribing",
+    session: AsyncSession | None = None,
+) -> None:
+    """Persist a single completed transcription chunk and broadcast live chunk progress."""
+    from datetime import datetime, timezone
+    async with _get_context_session(session) as s:
+        try:
+            job = await s.get(ProcessingJob, job_id)
+            if not job:
+                return
+            state = dict(job.checkpoint_state or {})
+            chunks_map = dict(state.get("chunk_transcripts") or {})
+            chunks_map[str(chunk_idx)] = chunk_payload
+            state["chunk_transcripts"] = chunks_map
+            job.checkpoint_state = state
+
+            timings = dict(job.node_timings or {})
+            completed_count = len(chunks_map)
+            timings["_progress"] = {
+                "stage": stage,
+                "chunk": completed_count,
+                "total_chunks": total_chunks,
+            }
+            if "chunk_seconds" not in timings or not isinstance(timings.get("chunk_seconds"), dict):
+                timings["chunk_seconds"] = {}
+            if "duration_s" in chunk_payload:
+                chunk_secs = dict(timings["chunk_seconds"])
+                chunk_secs[str(chunk_idx)] = chunk_payload["duration_s"]
+                timings["chunk_seconds"] = chunk_secs
+            job.node_timings = timings
+            job.last_heartbeat = datetime.now(timezone.utc)
+            await s.commit()
+
+            try:
+                from core.ws_manager import ws_manager
+                await ws_manager.broadcast(job_id, {
+                    "event": "job_progress",
+                    "job_id": job_id,
+                    "stage": stage,
+                    "chunk": completed_count,
+                    "total_chunks": total_chunks,
+                    "node_timings": timings,
+                })
+            except Exception:
+                pass
+        except Exception as exc:
+            logger.error("Failed to save chunk checkpoint for job %s (chunk=%s): %s", job_id, chunk_idx, exc)
+            await s.rollback()
+
+
+async def update_job_progress(
+    job_id: str,
+    stage: str,
+    chunk: int | None = None,
+    total_chunks: int | None = None,
+    timing_key: str | None = None,
+    duration_s: float | None = None,
+    session: AsyncSession | None = None,
+) -> None:
+    """Update current stage / chunk progress and optional step duration in ProcessingJob.node_timings."""
+    from datetime import datetime, timezone
+    async with _get_context_session(session) as s:
+        try:
+            job = await s.get(ProcessingJob, job_id)
+            if not job:
+                return
+            timings = dict(job.node_timings or {})
+            progress_obj: dict[str, Any] = {"stage": stage}
+            if chunk is not None:
+                progress_obj["chunk"] = chunk
+            if total_chunks is not None:
+                progress_obj["total_chunks"] = total_chunks
+            timings["_progress"] = progress_obj
+            if timing_key and duration_s is not None:
+                timings[timing_key] = round(duration_s, 3)
+            job.node_timings = timings
+            job.last_heartbeat = datetime.now(timezone.utc)
+            await s.commit()
+
+            try:
+                from core.ws_manager import ws_manager
+                await ws_manager.broadcast(job_id, {
+                    "event": "job_progress",
+                    "job_id": job_id,
+                    "stage": stage,
+                    "chunk": chunk,
+                    "total_chunks": total_chunks,
+                    "node_timings": timings,
+                })
+            except Exception:
+                pass
+        except Exception as exc:
+            logger.debug("Failed to update job progress for %s: %s", job_id, exc)
+            await s.rollback()
+
+
 async def get_job_checkpoint(job_id: str, session: AsyncSession | None = None) -> dict[str, Any] | None:
     """Retrieve saved intermediate node output dictionary for job resumption."""
     async with _get_context_session(session) as s:
