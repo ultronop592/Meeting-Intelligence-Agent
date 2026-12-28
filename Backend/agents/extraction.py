@@ -1,6 +1,9 @@
+import difflib
 import json
 import logging
 import os
+import re
+import time
 
 from groq import APIConnectionError, APIError, APITimeoutError, Groq, RateLimitError
 from langsmith import traceable
@@ -9,7 +12,7 @@ from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_ex
 
 from core.config import settings
 from core.llm_router import execute_with_llm_fallback, llm_router
-from models.schemas import AgentState, ExtractionOutput
+from models.schemas import ActionItem, AgentState, Decision, ExtractionOutput
 
 logger = logging.getLogger(__name__)
 
@@ -29,22 +32,125 @@ def _get_system_prompt() -> str:
     return _SYSTEM_PROMPT_TEMPLATE.format(schema=json.dumps(schema, indent=2))
 
 
-# Maximum words sent to the extraction LLM — longer transcripts are trimmed to
-# avoid context-window-exceeded errors. 12 000 words ≈ 48 000 tokens, well within
-# llama-3.1-70b context limits. Adjust via env var EXTRACTION_MAX_WORDS.
+# Maximum words sent to the extraction LLM per section — longer transcripts
+# are split into overlapping sections and merged without trimming the middle.
 _EXTRACTION_MAX_WORDS = int(os.environ.get("EXTRACTION_MAX_WORDS", 12_000))
+_EXTRACTION_OVERLAP_WORDS = int(os.environ.get("EXTRACTION_OVERLAP_WORDS", 200))
 
 
 def _truncate_transcript(transcript: str, max_words: int = _EXTRACTION_MAX_WORDS) -> str:
-    """Trim transcript to max_words from both ends (keep start and end)."""
+    """Legacy helper kept for backward compatibility; prefer split_transcript_into_sections."""
     words = transcript.split()
     if len(words) <= max_words:
         return transcript
-    # Keep first 80% + last 20% to preserve both context and conclusions
     keep_start = int(max_words * 0.8)
     keep_end = max_words - keep_start
     trimmed = words[:keep_start] + ["\n...[transcript trimmed for length]...\n"] + words[-keep_end:]
     return " ".join(trimmed)
+
+
+def split_transcript_into_sections(
+    transcript: str,
+    max_words: int = _EXTRACTION_MAX_WORDS,
+    overlap_words: int = _EXTRACTION_OVERLAP_WORDS,
+) -> list[str]:
+    """Split a long transcript into overlapping word sections so no part of the
+    meeting is trimmed or skipped.
+    """
+    words = transcript.split()
+    if len(words) <= max_words:
+        return [transcript]
+
+    step = max(1, max_words - max(0, min(overlap_words, max_words // 2)))
+    sections: list[str] = []
+    start = 0
+    total = len(words)
+
+    while start < total:
+        end = min(total, start + max_words)
+        sections.append(" ".join(words[start:end]))
+        if end >= total:
+            break
+        start += step
+
+    return sections
+
+
+def _norm_dedup_text(text: str) -> str:
+    return " ".join(re.sub(r"[^\w\s]", " ", (text or "").lower()).split())
+
+
+def _is_duplicate_text(a: str, b: str, threshold: float = 0.85) -> bool:
+    na = _norm_dedup_text(a)
+    nb = _norm_dedup_text(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    return difflib.SequenceMatcher(None, na, nb).ratio() >= threshold
+
+
+def _deduplicate_extraction(extractions: list[ExtractionOutput]) -> ExtractionOutput:
+    """Merge and deduplicate action items, decisions, participants, and key topics across sections."""
+    merged_actions: list[ActionItem] = []
+    merged_decisions: list[Decision] = []
+    merged_participants: list[str] = []
+    seen_participants: set[str] = set()
+    merged_topics: list[str] = []
+    seen_topics: set[str] = set()
+
+    for ext in extractions:
+        for item in ext.action_items or []:
+            matched_idx = None
+            for idx, existing in enumerate(merged_actions):
+                if _is_duplicate_text(existing.description, item.description):
+                    matched_idx = idx
+                    break
+            if matched_idx is None:
+                merged_actions.append(item)
+            else:
+                existing = merged_actions[matched_idx]
+                # Prefer concrete owner/due_date over TBD
+                existing_score = (existing.owner != "TBD") + (existing.due_date != "TBD")
+                new_score = (item.owner != "TBD") + (item.due_date != "TBD")
+                if new_score > existing_score or (
+                    new_score == existing_score and len(item.description) > len(existing.description)
+                ):
+                    merged_actions[matched_idx] = item
+
+        for dec in ext.decisions or []:
+            matched_idx = None
+            for idx, existing in enumerate(merged_decisions):
+                if _is_duplicate_text(existing.description, dec.description):
+                    matched_idx = idx
+                    break
+            if matched_idx is None:
+                merged_decisions.append(dec)
+            else:
+                existing = merged_decisions[matched_idx]
+                if len(dec.context or "") > len(existing.context or ""):
+                    merged_decisions[matched_idx] = dec
+
+        for p in ext.participants or []:
+            clean = p.strip()
+            key = clean.lower()
+            if clean and key not in seen_participants:
+                seen_participants.add(key)
+                merged_participants.append(clean)
+
+        for t in ext.key_topics or []:
+            clean = t.strip()
+            key = clean.lower()
+            if clean and key not in seen_topics:
+                seen_topics.add(key)
+                merged_topics.append(clean)
+
+    return ExtractionOutput(
+        action_items=merged_actions,
+        decisions=merged_decisions,
+        participants=merged_participants,
+        key_topics=merged_topics,
+    )
 
 
 @retry(
@@ -92,48 +198,67 @@ def extract_information(state: AgentState) -> dict:
     logger.info("Extraction: selected model=%s | reason=%s", selected_model, routing.reason)
     # -------------------------------------------------------------------------
 
-    # Truncate very long transcripts to avoid context-window-exceeded errors
-    safe_transcript = _truncate_transcript(transcript_text)
-    if len(safe_transcript) < len(transcript_text):
-        logger.warning(
-            "Transcript truncated from %d to %d words for extraction (limit=%d)",
-            word_count, _EXTRACTION_MAX_WORDS, _EXTRACTION_MAX_WORDS,
+    # Split long transcripts into overlapping sections instead of trimming the middle
+    max_words = int(os.environ.get("EXTRACTION_MAX_WORDS", _EXTRACTION_MAX_WORDS))
+    sections = split_transcript_into_sections(transcript_text, max_words=max_words)
+    if len(sections) > 1:
+        logger.info(
+            "Extraction: splitting %d words into %d overlapping section(s) (limit=%d words/section)",
+            word_count, len(sections), max_words,
         )
 
     try:
         groq_client = Groq(api_key=settings.groq_api_key)
-        system_prompt = _get_system_prompt()
-        # Phase 7: Hinglish & Code-Switching Detection
-        try:
-            from core.hinglish_normalizer import detect_code_switching, build_hinglish_system_instruction
-            cs_result = detect_code_switching(safe_transcript)
-            if cs_result["is_code_switched"]:
-                logger.info("Extraction: Hinglish code-switching detected (score=%.2f)", cs_result["score"])
-                system_prompt += build_hinglish_system_instruction()
-        except Exception as cs_err:
-            logger.debug("Hinglish detection error: %s", cs_err)
+        base_system_prompt = _get_system_prompt()
         if getattr(state, "verification_retry_count", 0) > 0:
-            system_prompt += (
+            base_system_prompt += (
                 "\n\nFEEDBACK FROM VERIFICATION PASS:\n"
                 "The previous extraction pass extracted items that were unsupported by verbatim transcript quotes.\n"
                 "CRITICAL: Do NOT invent tasks, guess owners, or fabricate deadlines. Extract ONLY action items "
                 "where a participant explicitly stated or agreed to a specific task, with real supporting text in the transcript."
             )
 
-        raw_json, model_used = execute_with_llm_fallback(
-            lambda model: _call_extraction_llm(
-                groq_client,
-                system_prompt,
-                safe_transcript,
-                model,
-            ),
-            primary_model=selected_model,
-            fallback_model=settings.llm_fast_model,
-        )
-        if not raw_json:
-            return {"errors": state.errors + ["Groq returned an empty extraction response"]}
+        section_extractions: list[ExtractionOutput] = []
+        model_used = selected_model
 
-        extraction = ExtractionOutput.model_validate_json(raw_json)
+        for sec_idx, section_text in enumerate(sections):
+            sec_t0 = time.perf_counter()
+            section_prompt = base_system_prompt
+            # Phase 7: Hinglish & Code-Switching Detection per section
+            try:
+                from core.hinglish_normalizer import detect_code_switching, build_hinglish_system_instruction
+                cs_result = detect_code_switching(section_text)
+                if cs_result["is_code_switched"]:
+                    logger.info("Extraction: Hinglish code-switching detected in section %d/%d (score=%.2f)", sec_idx + 1, len(sections), cs_result["score"])
+                    section_prompt += build_hinglish_system_instruction()
+            except Exception as cs_err:
+                logger.debug("Hinglish detection error: %s", cs_err)
+
+            raw_json, model_used = execute_with_llm_fallback(
+                lambda model, sp=section_prompt, st=section_text: _call_extraction_llm(
+                    groq_client,
+                    sp,
+                    st,
+                    model,
+                ),
+                primary_model=selected_model,
+                fallback_model=settings.llm_fast_model,
+            )
+            sec_elapsed = round(time.perf_counter() - sec_t0, 3)
+            logger.info(
+                "Extraction LLM section %d/%d completed in %.2fs (model=%s)",
+                sec_idx + 1, len(sections), sec_elapsed, model_used,
+            )
+            if not raw_json:
+                return {"errors": state.errors + ["Groq returned an empty extraction response"]}
+
+            section_extractions.append(ExtractionOutput.model_validate_json(raw_json))
+
+        extraction = (
+            section_extractions[0]
+            if len(section_extractions) == 1
+            else _deduplicate_extraction(section_extractions)
+        )
         return {
             "extraction": extraction,
             "llm_model_used": model_used,
