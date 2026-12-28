@@ -42,6 +42,7 @@ SUPPORTED FORMATS
 .mp3 .wav .m4a .ogg .flac .webm .mp4
 """
 
+import asyncio
 import concurrent.futures
 import logging
 import os
@@ -49,8 +50,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from groq import APIConnectionError, APIError, APITimeoutError, Groq, RateLimitError
 from langsmith import traceable
@@ -104,33 +106,72 @@ def _validate_audio_file(file_path: str) -> Path:
 
 
 # =============================================================================
-# Whisper API call (with retry)
+# Whisper API call (with retry-after aware RateLimitError handling)
 # =============================================================================
 
-@retry(
-    retry=retry_if_exception_type((APIConnectionError, APITimeoutError, RateLimitError)),
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=2, max=8),
-    reraise=True,
-)
+def _extract_retry_after_seconds(exc: RateLimitError, attempt: int) -> float:
+    """Parse Retry-After header from a 429 RateLimitError, with exponential fallback."""
+    fallback = float(min(2 ** attempt, 30))
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None) if resp is not None else None
+    if headers:
+        raw = headers.get("retry-after") or headers.get("Retry-After")
+        if raw is not None:
+            try:
+                val = float(str(raw).strip())
+                if val > 0:
+                    return min(val, 60.0)
+            except (TypeError, ValueError):
+                pass
+    return fallback
+
+
+def _call_with_retry_after(fn: Callable[[], Any], max_attempts: Optional[int] = None) -> Any:
+    """Execute *fn*, retrying on 429 (honouring Retry-After) and transient errors."""
+    attempts = max(1, int(max_attempts or getattr(settings, "whisper_max_retries", 5)))
+    last_exc: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return fn()
+        except RateLimitError as exc:
+            last_exc = exc
+            if attempt >= attempts:
+                raise
+            delay = _extract_retry_after_seconds(exc, attempt)
+            logger.warning(
+                "Whisper 429 RateLimitError (attempt %d/%d); sleeping %.2fs (retry-after)",
+                attempt, attempts, delay,
+            )
+            time.sleep(delay)
+        except (APIConnectionError, APITimeoutError) as exc:
+            last_exc = exc
+            if attempt >= attempts:
+                raise
+            delay = float(min(2 ** attempt, 16))
+            logger.warning(
+                "Whisper transient error %s (attempt %d/%d); sleeping %.2fs",
+                type(exc).__name__, attempt, attempts, delay,
+            )
+            time.sleep(delay)
+    if last_exc is not None:
+        raise last_exc
+
+
 def _call_whisper_api(client: Groq, audio_path: Path) -> str:
     """Call Whisper and return plain-text transcript."""
-    with open(audio_path, "rb") as audio_file:
-        response = client.audio.transcriptions.create(
-            model=WHISPER_MODEL,
-            file=audio_file,
-            response_format="text",
-            language="en",
-        )
-    return str(response)
+    def _do_call() -> str:
+        with open(audio_path, "rb") as audio_file:
+            response = client.audio.transcriptions.create(
+                model=WHISPER_MODEL,
+                file=audio_file,
+                response_format="text",
+                language="en",
+            )
+        return str(response)
+
+    return _call_with_retry_after(_do_call)
 
 
-@retry(
-    retry=retry_if_exception_type((APIConnectionError, APITimeoutError, RateLimitError)),
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=2, max=8),
-    reraise=True,
-)
 class VerboseTranscriptionResult(list):
     """List of timed segments that also carries word-level timestamps.
 
@@ -303,12 +344,6 @@ def assign_speakers_to_words(
     return words
 
 
-@retry(
-    retry=retry_if_exception_type((APIConnectionError, APITimeoutError, RateLimitError)),
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=2, max=8),
-    reraise=True,
-)
 def _call_whisper_verbose(client: Groq, audio_path: Path) -> VerboseTranscriptionResult:
     """Call Whisper in verbose_json mode with word-level timestamps.
 
@@ -316,28 +351,30 @@ def _call_whisper_verbose(client: Groq, audio_path: Path) -> VerboseTranscriptio
       - Each item is {"text": str, "start": float, "end": float}
       - .words contains [{"word": str, "start": float, "end": float}]
     """
-    with open(audio_path, "rb") as audio_file:
-        try:
-            response = client.audio.transcriptions.create(
-                model=WHISPER_MODEL,
-                file=audio_file,
-                response_format="verbose_json",
-                timestamp_granularities=["word", "segment"],
-                language="en",
-            )
-        except Exception as exc:
-            logger.warning(
-                "Whisper with timestamp_granularities failed (%s), falling back to standard verbose_json",
-                exc,
-            )
-            audio_file.seek(0)
-            response = client.audio.transcriptions.create(
-                model=WHISPER_MODEL,
-                file=audio_file,
-                response_format="verbose_json",
-                language="en",
-            )
+    def _do_call():
+        with open(audio_path, "rb") as audio_file:
+            try:
+                return client.audio.transcriptions.create(
+                    model=WHISPER_MODEL,
+                    file=audio_file,
+                    response_format="verbose_json",
+                    timestamp_granularities=["word", "segment"],
+                    language="en",
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Whisper with timestamp_granularities failed (%s), falling back to standard verbose_json",
+                    exc,
+                )
+                audio_file.seek(0)
+                return client.audio.transcriptions.create(
+                    model=WHISPER_MODEL,
+                    file=audio_file,
+                    response_format="verbose_json",
+                    language="en",
+                )
 
+    response = _call_with_retry_after(_do_call)
     segments, words = _extract_segments_and_words(response)
     if not words and segments:
         words = _synthesize_words_from_segments(segments)
@@ -505,13 +542,74 @@ def _deduplicate_boundary_text(prev_text: str, next_text: str, max_overlap_words
 _CHUNK_OFFSETS_CACHE: dict[str, float] = {}
 
 
-def _split_audio_with_ffmpeg(audio_path: Path, chunk_dir: str) -> list[Path]:
+def _extract_speech_mp3(input_path: Path, output_dir: str) -> tuple[Path, bool, float]:
+    """Convert *input_path* (video or audio) to a compact mono 16kHz 32kbps speech MP3.
+
+    Returns (working_path, extracted_ok, duration_seconds).
+    Falls back to (input_path, False, duration_seconds) if ffmpeg is unavailable
+    or conversion fails.
+    """
+    t0 = time.perf_counter()
+    if not _ffmpeg_available():
+        return input_path, False, round(time.perf_counter() - t0, 3)
+
+    out_path = Path(output_dir) / "speech.mp3"
+    cmd = [
+        "ffmpeg",
+        "-i", str(input_path),
+        "-vn",
+        "-ac", "1",
+        "-ar", "16000",
+        "-c:a", "libmp3lame",
+        "-b:a", "32k",
+        str(out_path),
+        "-y",
+        "-loglevel", "error",
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        elapsed = round(time.perf_counter() - t0, 3)
+        if res.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0:
+            logger.info(
+                "Extracted speech MP3 in %.2fs | %.2f MB -> %.2f MB | file=%s",
+                elapsed,
+                input_path.stat().st_size / (1024 * 1024),
+                out_path.stat().st_size / (1024 * 1024),
+                out_path.name,
+            )
+            return out_path, True, elapsed
+        logger.warning(
+            "Speech MP3 extraction failed (exit %s) in %.2fs; falling back to original file: %s",
+            res.returncode,
+            elapsed,
+            (res.stderr or "")[:300].strip(),
+        )
+    except Exception as exc:
+        elapsed = round(time.perf_counter() - t0, 3)
+        logger.warning("Speech MP3 extraction raised (%s) in %.2fs; falling back to original file", exc, elapsed)
+
+    try:
+        if out_path.exists():
+            out_path.unlink()
+    except OSError:
+        pass
+    return input_path, False, round(time.perf_counter() - t0, 3)
+
+
+def _split_audio_with_ffmpeg(
+    audio_path: Path,
+    chunk_dir: str,
+    copy_codec: Optional[bool] = None,
+) -> list[Path]:
     """Split *audio_path* into silence-aligned MP3 audio-only chunks.
 
-    Always outputs MP3 (strips video track with -vn and re-encodes audio at
-    64 kbps). Uses silence detection near chunk boundaries to prevent word slicing.
+    When *copy_codec* is True (or auto-detected for an already-extracted
+    ``speech.mp3``), uses ``-c:a copy`` to avoid re-encoding twice.
+    Otherwise strips video track with ``-vn`` and encodes at 64 kbps MP3.
     """
     output_pattern = os.path.join(chunk_dir, "chunk_%03d.mp3")
+    use_copy = (audio_path.name == "speech.mp3") if copy_codec is None else copy_codec
+    codec_args = ["-c:a", "copy"] if use_copy else ["-vn", "-c:a", "libmp3lame", "-b:a", "64k"]
 
     total_duration = _get_audio_duration_seconds(audio_path)
     search_window = float(getattr(settings, "audio_chunk_silence_window_seconds", 30))
@@ -525,17 +623,15 @@ def _split_audio_with_ffmpeg(audio_path: Path, chunk_dir: str) -> list[Path]:
 
     if cut_points:
         logger.info(
-            "Using silence-aware cut points near pauses: %s (total: %.1fs)",
-            cut_points, total_duration,
+            "Using silence-aware cut points near pauses: %s (total: %.1fs, copy_codec=%s)",
+            cut_points, total_duration, use_copy,
         )
         cmd = [
             "ffmpeg",
             "-i", str(audio_path),
             "-f", "segment",
             "-segment_times", ",".join(str(p) for p in cut_points),
-            "-vn",
-            "-c:a", "libmp3lame",
-            "-b:a", "64k",
+            *codec_args,
             "-reset_timestamps", "1",
             output_pattern,
             "-y",
@@ -547,9 +643,7 @@ def _split_audio_with_ffmpeg(audio_path: Path, chunk_dir: str) -> list[Path]:
             "-i", str(audio_path),
             "-f", "segment",
             "-segment_time", str(CHUNK_DURATION_SECONDS),
-            "-vn",
-            "-c:a", "libmp3lame",
-            "-b:a", "64k",
+            *codec_args,
             "-reset_timestamps", "1",
             output_pattern,
             "-y",
@@ -591,14 +685,20 @@ def _transcribe_in_chunks(
     audio_path: Path,
     want_timed: bool = False,
     concurrency: int | None = None,
+    copy_codec: Optional[bool] = None,
+    completed_chunks: Optional[dict[int | str, dict]] = None,
+    on_chunk_complete: Optional[Callable[[int, dict, int], None]] = None,
 ) -> ChunkTranscriptionResult:
     """Split *audio_path* into chunks and transcribe them in parallel with concurrency cap.
 
     Args:
-        client:      Authenticated Groq client.
-        audio_path:  Path to the large audio file (> Groq 25 MB limit).
-        want_timed:  If True, collect timed segments and word timestamps with global offsets.
-        concurrency: Max concurrent chunk transcriptions (defaults to settings.transcription_concurrency).
+        client:            Authenticated Groq client.
+        audio_path:        Path to the large audio file (> Groq 25 MB limit).
+        want_timed:        If True, collect timed segments and word timestamps with global offsets.
+        concurrency:       Max concurrent chunk transcriptions (defaults to settings.transcription_concurrency).
+        copy_codec:        If True, split using ``-c:a copy`` without re-encoding.
+        completed_chunks:  Optional map of chunk_idx -> saved chunk payload to skip already-done parts.
+        on_chunk_complete: Optional callback(chunk_idx, payload, total_chunks) fired as each chunk finishes.
 
     Returns:
         ChunkTranscriptionResult unpacking as (plain_transcript, timed_segments),
@@ -614,10 +714,19 @@ def _transcribe_in_chunks(
             "(Windows: winget install ffmpeg  |  macOS: brew install ffmpeg)"
         )
 
-    concurrency_limit = concurrency or getattr(settings, "transcription_concurrency", 4)
+    env_concurrency = os.environ.get("TRANSCRIPTION_CONCURRENCY")
+    default_concurrency = int(env_concurrency) if (env_concurrency and env_concurrency.isdigit()) else getattr(settings, "transcription_concurrency", 4)
+    concurrency_limit = concurrency or default_concurrency
+    saved_map: dict[int, dict] = {}
+    if completed_chunks:
+        for k, v in completed_chunks.items():
+            try:
+                saved_map[int(k)] = v
+            except (TypeError, ValueError):
+                continue
 
     with tempfile.TemporaryDirectory(prefix="meeting_agent_chunks_") as chunk_dir:
-        chunks = _split_audio_with_ffmpeg(audio_path, chunk_dir)
+        chunks = _split_audio_with_ffmpeg(audio_path, chunk_dir, copy_codec=copy_codec)
         num_chunks = len(chunks)
 
         # Resolve time offsets for each chunk
@@ -628,6 +737,21 @@ def _transcribe_in_chunks(
 
         def _worker_transcribe_chunk(item: tuple[int, Path, float]) -> tuple[int, list[str], list[dict], list[dict]]:
             idx, c_path, offset = item
+
+            if idx in saved_map:
+                cached = saved_map[idx]
+                logger.info("Skipping chunk %d/%d (already completed)", idx + 1, num_chunks)
+                c_plain = list(cached.get("plain") or [])
+                c_timed = list(cached.get("timed") or [])
+                c_words = list(cached.get("words") or [])
+                if on_chunk_complete:
+                    try:
+                        on_chunk_complete(idx, cached, num_chunks)
+                    except Exception:
+                        pass
+                return (idx, c_plain, c_timed, c_words)
+
+            chunk_t0 = time.perf_counter()
             chunk_size_mb = c_path.stat().st_size / (1024 * 1024) if c_path.exists() else 0.0
 
             logger.info(
@@ -662,6 +786,21 @@ def _transcribe_in_chunks(
                 txt = _call_whisper_api(client, c_path).strip()
                 if txt:
                     c_plain.append(txt)
+
+            chunk_elapsed = round(time.perf_counter() - chunk_t0, 3)
+            logger.info(
+                "Completed chunk %d/%d in %.2fs",
+                idx + 1, num_chunks, chunk_elapsed,
+            )
+            if on_chunk_complete:
+                try:
+                    on_chunk_complete(
+                        idx,
+                        {"plain": c_plain, "timed": c_timed, "words": c_words, "duration_s": chunk_elapsed},
+                        num_chunks,
+                    )
+                except Exception:
+                    pass
 
             return (idx, c_plain, c_timed, c_words)
 
@@ -749,7 +888,6 @@ def transcribe_audio(state: AgentState) -> dict:
     try:
         audio_path = _validate_audio_file(state.audio_file_path)
         client     = Groq(api_key=settings.groq_api_key, timeout=settings.groq_timeout_seconds)
-        file_size  = audio_path.stat().st_size
 
         # Check if _call_whisper_api has been explicitly mocked in tests
         is_plain_mocked = (
@@ -758,46 +896,101 @@ def transcribe_audio(state: AgentState) -> dict:
             or type(_call_whisper_api).__name__ in ("MagicMock", "Mock")
         )
 
-        # ------------------------------------------------------------------
-        # Step A: Run speaker diarization on the FULL file (before chunking)
-        #         Pyannote handles large files natively — no size limit.
-        # ------------------------------------------------------------------
-        speaker_segments = _try_diarize(audio_path)
-        raw_words: list[dict] = []
+        completed_chunks_map = (state.checkpoint_state or {}).get("chunk_transcripts") or {}
+        try:
+            main_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            main_loop = None
 
-        # ------------------------------------------------------------------
-        # Step B: Transcription — chunked for large files, direct for small
-        # ------------------------------------------------------------------
-        if file_size > MAX_GROQ_TRANSCRIPTION_BYTES:
-            logger.info(
-                "File size %.2f MB exceeds Groq limit %.0f MB — using chunked transcription",
-                file_size / (1024 * 1024),
-                MAX_GROQ_TRANSCRIPTION_BYTES / (1024 * 1024),
-            )
-            chunk_res = _transcribe_in_chunks(client, audio_path, want_timed=True)
-            plain_transcript = chunk_res[0]
-            timed_segments   = chunk_res[1]
-            raw_words        = getattr(chunk_res, "words", None) or (chunk_res[2] if len(chunk_res) >= 3 else [])
-            if not raw_words:
-                raw_words = (
-                    _synthesize_words_from_segments(timed_segments)
-                    if timed_segments
-                    else _synthesize_words_from_text(plain_transcript)
+        def _persist_chunk(idx: int, payload: dict, total_chunks: int) -> None:
+            if not state.job_id:
+                return
+            try:
+                from db.database import save_chunk_checkpoint
+                if main_loop and main_loop.is_running():
+                    asyncio.run_coroutine_threadsafe(
+                        save_chunk_checkpoint(
+                            job_id=state.job_id,
+                            chunk_idx=idx,
+                            chunk_payload=payload,
+                            total_chunks=total_chunks,
+                            stage="transcribing",
+                        ),
+                        main_loop,
+                    )
+            except Exception as cp_err:
+                logger.debug("Failed to persist chunk %d checkpoint: %s", idx, cp_err)
+
+        def _emit_stage(stage_name: str, timing_key: Optional[str] = None, duration_s: Optional[float] = None) -> None:
+            if not state.job_id or not main_loop or not main_loop.is_running():
+                return
+            try:
+                from db.database import update_job_progress
+                asyncio.run_coroutine_threadsafe(
+                    update_job_progress(
+                        job_id=state.job_id,
+                        stage=stage_name,
+                        timing_key=timing_key,
+                        duration_s=duration_s,
+                    ),
+                    main_loop,
                 )
-        elif is_plain_mocked:
-            # Compatibility path for test cases that specifically patch _call_whisper_api
-            plain_transcript = _call_whisper_api(client, audio_path).strip()
-            timed_segments   = []
-            raw_words        = _synthesize_words_from_text(plain_transcript)
-        else:
-            verbose_res = _call_whisper_verbose(client, audio_path)
-            timed_segments = verbose_res
-            raw_words = getattr(verbose_res, "words", None) or []
-            plain_transcript = " ".join(
-                seg["text"].strip() for seg in timed_segments if seg.get("text")
-            ).strip()
-            if not raw_words:
-                raw_words = _synthesize_words_from_segments(timed_segments)
+            except Exception:
+                pass
+
+        with tempfile.TemporaryDirectory(prefix="meeting_speech_") as speech_tmp_dir:
+            _emit_stage("extracting_audio")
+            working_path, extracted_mp3, extraction_s = _extract_speech_mp3(audio_path, speech_tmp_dir)
+            _emit_stage("transcribing", timing_key="extraction_seconds", duration_s=extraction_s)
+            file_size = working_path.stat().st_size
+
+            # ------------------------------------------------------------------
+            # Step A: Run speaker diarization on the FULL audio (before chunking)
+            # ------------------------------------------------------------------
+            speaker_segments = _try_diarize(working_path)
+            raw_words: list[dict] = []
+
+            # ------------------------------------------------------------------
+            # Step B: Transcription — chunked for large files, direct for small
+            # ------------------------------------------------------------------
+            if file_size > MAX_GROQ_TRANSCRIPTION_BYTES:
+                logger.info(
+                    "File size %.2f MB exceeds Groq limit %.0f MB — using chunked transcription (extraction=%.2fs)",
+                    file_size / (1024 * 1024),
+                    MAX_GROQ_TRANSCRIPTION_BYTES / (1024 * 1024),
+                    extraction_s,
+                )
+                chunk_res = _transcribe_in_chunks(
+                    client,
+                    working_path,
+                    want_timed=True,
+                    copy_codec=extracted_mp3,
+                    completed_chunks=completed_chunks_map,
+                    on_chunk_complete=_persist_chunk,
+                )
+                plain_transcript = chunk_res[0]
+                timed_segments   = chunk_res[1]
+                raw_words        = getattr(chunk_res, "words", None) or (chunk_res[2] if len(chunk_res) >= 3 else [])
+                if not raw_words:
+                    raw_words = (
+                        _synthesize_words_from_segments(timed_segments)
+                        if timed_segments
+                        else _synthesize_words_from_text(plain_transcript)
+                    )
+            elif is_plain_mocked:
+                # Compatibility path for test cases that specifically patch _call_whisper_api
+                plain_transcript = _call_whisper_api(client, working_path).strip()
+                timed_segments   = []
+                raw_words        = _synthesize_words_from_text(plain_transcript)
+            else:
+                verbose_res = _call_whisper_verbose(client, working_path)
+                timed_segments = verbose_res
+                raw_words = getattr(verbose_res, "words", None) or []
+                plain_transcript = " ".join(
+                    seg["text"].strip() for seg in timed_segments if seg.get("text")
+                ).strip()
+                if not raw_words:
+                    raw_words = _synthesize_words_from_segments(timed_segments)
 
         if not plain_transcript:
             return {"errors": state.errors + ["Whisper returned an empty transcript"]}
