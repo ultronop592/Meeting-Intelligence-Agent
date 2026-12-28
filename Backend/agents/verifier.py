@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import time
 from typing import Any, Optional
 
 from groq import APIConnectionError, APIError, APITimeoutError, Groq, RateLimitError
@@ -221,6 +222,53 @@ def _call_verifier_llm(client: Groq, system_prompt: str, user_content: str, mode
 # 4. MAIN VERIFICATION FUNCTION (LANGGRAPH NODE)
 # =============================================================================
 
+def split_text_overlapping_sections(
+    text: str,
+    section_size: int = 18000,
+    overlap: int = 1500,
+) -> list[str]:
+    """Split *text* into overlapping character sections so long transcripts are
+    verified end-to-end without dropping items near the end of the meeting.
+    """
+    if not text or len(text) <= section_size:
+        return [text] if text else []
+
+    step = max(1, section_size - max(0, min(overlap, section_size // 2)))
+    sections: list[str] = []
+    start = 0
+    text_len = len(text)
+
+    while start < text_len:
+        end = min(text_len, start + section_size)
+        sections.append(text[start:end])
+        if end >= text_len:
+            break
+        start += step
+
+    return sections
+
+
+def _merge_verification_candidates(
+    target_map: dict[int, VerifiedItemCandidate],
+    candidates: list[VerifiedItemCandidate],
+    full_transcript: str,
+) -> None:
+    """Merge verification results across sections: supported in ANY section means supported."""
+    for cand in candidates:
+        existing = target_map.get(cand.index)
+        if existing is None:
+            target_map[cand.index] = cand
+            continue
+
+        if cand.supported and not existing.supported:
+            target_map[cand.index] = cand
+        elif cand.supported and existing.supported:
+            cand_ok, cand_score, _ = check_quote_in_transcript(cand.quote, full_transcript, threshold=0.60)
+            ext_ok, ext_score, _ = check_quote_in_transcript(existing.quote, full_transcript, threshold=0.60)
+            if (cand_ok and not ext_ok) or (cand_score > ext_score):
+                target_map[cand.index] = cand
+
+
 @traceable(
     name="verify_extractions",
     tags=["verifier", "phase-2", PROMPT_VERSION],
@@ -270,10 +318,12 @@ def verify_extractions(state: AgentState) -> dict:
     schema_str = json.dumps(VerificationResponse.model_json_schema(), indent=2)
     system_prompt = _VERIFIER_SYSTEM_PROMPT.format(schema=schema_str)
 
-    user_content = (
-        f"MEETING TRANSCRIPT:\n\n{transcript_text[:18000]}\n\n"
-        f"PROPOSED ACTION ITEMS:\n{json.dumps(items_payload, indent=2)}\n\n"
-        f"PROPOSED DECISIONS:\n{json.dumps(decisions_payload, indent=2)}\n"
+    section_chars = int(os.environ.get("VERIFIER_SECTION_CHARS", 18000))
+    section_overlap = int(os.environ.get("VERIFIER_SECTION_OVERLAP", 1500))
+    sections = split_text_overlapping_sections(
+        transcript_text,
+        section_size=section_chars,
+        overlap=section_overlap,
     )
 
     verified_actions_map: dict[int, VerifiedItemCandidate] = {}
@@ -285,24 +335,47 @@ def verify_extractions(state: AgentState) -> dict:
             # Use fast 8b model for verification to keep cost low and speed high
             selected_model = settings.llm_fast_model or "llama-3.1-8b-instant"
 
-            raw_json, _ = execute_with_llm_fallback(
-                lambda model: _call_verifier_llm(
-                    groq_client,
-                    system_prompt,
-                    user_content,
-                    model,
-                ),
-                primary_model=selected_model,
-                fallback_model="llama-3.3-70b-versatile",
-            )
-
-            if raw_json:
-                data = json.loads(raw_json)
-                resp = VerificationResponse.model_validate(data)
-                for item in resp.action_items_verification:
-                    verified_actions_map[item.index] = item
-                for dec in resp.decisions_verification:
-                    verified_decisions_map[dec.index] = dec
+            for sec_idx, section_text in enumerate(sections):
+                sec_t0 = time.perf_counter()
+                user_content = (
+                    f"MEETING TRANSCRIPT (SECTION {sec_idx + 1}/{len(sections)}):\n\n{section_text}\n\n"
+                    f"PROPOSED ACTION ITEMS:\n{json.dumps(items_payload, indent=2)}\n\n"
+                    f"PROPOSED DECISIONS:\n{json.dumps(decisions_payload, indent=2)}\n"
+                )
+                try:
+                    raw_json, _ = execute_with_llm_fallback(
+                        lambda model, uc=user_content: _call_verifier_llm(
+                            groq_client,
+                            system_prompt,
+                            uc,
+                            model,
+                        ),
+                        primary_model=selected_model,
+                        fallback_model="llama-3.3-70b-versatile",
+                    )
+                    sec_elapsed = round(time.perf_counter() - sec_t0, 3)
+                    logger.info(
+                        "Verifier LLM section %d/%d completed in %.2fs",
+                        sec_idx + 1, len(sections), sec_elapsed,
+                    )
+                    if raw_json:
+                        data = json.loads(raw_json)
+                        resp = VerificationResponse.model_validate(data)
+                        _merge_verification_candidates(
+                            verified_actions_map,
+                            resp.action_items_verification,
+                            transcript_text,
+                        )
+                        _merge_verification_candidates(
+                            verified_decisions_map,
+                            resp.decisions_verification,
+                            transcript_text,
+                        )
+                except Exception as sec_exc:
+                    logger.warning(
+                        "Verifier LLM section %d/%d failed: %s",
+                        sec_idx + 1, len(sections), sec_exc,
+                    )
         except Exception as exc:
             logger.warning("Verifier LLM call failed, falling back to programmatic matching: %s", exc)
 
