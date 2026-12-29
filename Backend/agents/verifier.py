@@ -191,6 +191,18 @@ def find_quote_timestamp(
             secs = int(start_sec % 60)
             return f"{mins:02d}:{secs:02d}"
 
+    # Fallback: search word-level Whisper timestamps when diarization is unavailable
+    if transcript_words and len(quote_tokens) >= 2:
+        anchor_len = min(5, len(quote_tokens))
+        anchor = quote_tokens[:anchor_len]
+        norm_words = [normalize_text_for_matching(w.get("word", "")) for w in transcript_words]
+        for idx in range(0, len(norm_words) - anchor_len + 1):
+            if norm_words[idx : idx + anchor_len] == anchor:
+                start_sec = float(transcript_words[idx].get("start", 0.0))
+                mins = int(start_sec // 60)
+                secs = int(start_sec % 60)
+                return f"{mins:02d}:{secs:02d}"
+
     return None
 
 
@@ -318,8 +330,8 @@ def verify_extractions(state: AgentState) -> dict:
     schema_str = json.dumps(VerificationResponse.model_json_schema(), indent=2)
     system_prompt = _VERIFIER_SYSTEM_PROMPT.format(schema=schema_str)
 
-    section_chars = int(os.environ.get("VERIFIER_SECTION_CHARS", 18000))
-    section_overlap = int(os.environ.get("VERIFIER_SECTION_OVERLAP", 1500))
+    section_chars = int(os.environ.get("VERIFIER_SECTION_CHARS", 12000))
+    section_overlap = int(os.environ.get("VERIFIER_SECTION_OVERLAP", 1200))
     sections = split_text_overlapping_sections(
         transcript_text,
         section_size=section_chars,
@@ -387,6 +399,8 @@ def verify_extractions(state: AgentState) -> dict:
     for idx, item in enumerate(candidate_items):
         v_info = verified_actions_map.get(idx)
         raw_quote = v_info.quote if (v_info and v_info.supported) else None
+        if raw_quote and len(raw_quote) > 800:
+            raw_quote = raw_quote[:800].rsplit(" ", 1)[0]
         
         # If LLM didn't find quote, attempt heuristic description search in transcript
         if not raw_quote:
@@ -442,6 +456,8 @@ def verify_extractions(state: AgentState) -> dict:
     for idx, dec in enumerate(candidate_decisions):
         v_info = verified_decisions_map.get(idx)
         raw_quote = v_info.quote if (v_info and v_info.supported) else None
+        if raw_quote and len(raw_quote) > 800:
+            raw_quote = raw_quote[:800].rsplit(" ", 1)[0]
 
         if not raw_quote:
             is_grounded, match_score, matched_span = check_quote_in_transcript(
