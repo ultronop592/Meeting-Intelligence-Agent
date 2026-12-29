@@ -572,7 +572,7 @@ async def save_chunk_checkpoint(
 ) -> None:
     """Persist a single completed transcription chunk and broadcast live chunk progress."""
     from datetime import datetime, timezone
-    async with _get_context_session(session) as s:
+    async with _chunk_checkpoint_lock, _get_context_session(session) as s:
         try:
             job = await s.get(ProcessingJob, job_id)
             if not job:
