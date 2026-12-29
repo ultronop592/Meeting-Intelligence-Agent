@@ -59,6 +59,7 @@ from langsmith import traceable
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from core.config import settings
+from core.event_loop import get_main_loop
 from models.schemas import AgentState
 
 logger = logging.getLogger(__name__)
@@ -897,10 +898,7 @@ def transcribe_audio(state: AgentState) -> dict:
         )
 
         completed_chunks_map = (state.checkpoint_state or {}).get("chunk_transcripts") or {}
-        try:
-            main_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            main_loop = None
+        main_loop = get_main_loop()
 
         def _persist_chunk(idx: int, payload: dict, total_chunks: int) -> None:
             if not state.job_id:
