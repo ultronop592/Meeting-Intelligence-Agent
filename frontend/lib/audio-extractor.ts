@@ -7,7 +7,7 @@
  */
 
 const VIDEO_EXTENSIONS = [".mp4", ".mp.4", ".mov", ".mkv", ".avi"];
-const FFMPEG_CORE_BASE_URL = "https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd";
+const FFMPEG_CORE_BASE_URL = "https://unpkg.com/@ffmpeg/core@0.13.0/dist/esm";
 
 export type PrepareStage = "preparing" | "uploading";
 
