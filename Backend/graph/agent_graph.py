@@ -237,8 +237,8 @@ def _make_tracked_node(node_name: str, node_fn):
             t0 = time.time()
             if state.job_id:
                 try:
-                    loop = asyncio.get_event_loop()
-                    if loop.is_running():
+                    loop = get_main_loop()
+                    if loop:
                         asyncio.run_coroutine_threadsafe(
                             ws_manager.broadcast(state.job_id, {
                                 "event": "node_started",
@@ -260,8 +260,8 @@ def _make_tracked_node(node_name: str, node_fn):
 
             if state.job_id:
                 try:
-                    loop = asyncio.get_event_loop()
-                    if loop.is_running():
+                    loop = get_main_loop()
+                    if loop:
                         serialized = _serialize_node_output(node_name, res)
                         asyncio.run_coroutine_threadsafe(
                             save_job_checkpoint(
@@ -276,8 +276,8 @@ def _make_tracked_node(node_name: str, node_fn):
                     pass
 
                 try:
-                    loop = asyncio.get_event_loop()
-                    if loop.is_running():
+                    loop = get_main_loop()
+                    if loop:
                         asyncio.run_coroutine_threadsafe(
                             ws_manager.broadcast(state.job_id, {
                                 "event": "node_completed",
