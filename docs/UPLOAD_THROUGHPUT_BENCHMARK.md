@@ -11,7 +11,7 @@
 - **Python Runtime:** Python `3.12.3` (FastAPI ASGI Async)
 - **Upload Chunking Buffer:** `1 MB streaming buffer (UPLOAD_CHUNK_SIZE_BYTES)`
 - **Disk Storage:** `NVMe / SSD Direct Async Stream`
-- **Timestamp:** `2026-11-01T10:16:06.913323+00:00`
+- **Timestamp:** `2026-12-29T14:40:35.871755+00:00`
 
 ---
 
@@ -19,30 +19,30 @@
 
 | Network Scenario | Payload Size | Wire Rate Ceiling | Actual Transfer Time | Effective Throughput | Status |
 |:-----------------|:------------:|:-----------------:|:--------------------:|:--------------------:|:------:|
-| Localhost Server Ingest | 1.0 MB | Localhost Unthrottled | 0.033 s | **30.06 MB/s** | ✅ 200 OK |
-| Localhost Server Ingest | 5.0 MB | Localhost Unthrottled | 0.024 s | **212.31 MB/s** | ✅ 200 OK |
-| Localhost Server Ingest | 10.0 MB | Localhost Unthrottled | 0.025 s | **404.15 MB/s** | ✅ 200 OK |
-| Localhost Server Ingest | 25.0 MB | Localhost Unthrottled | 0.061 s | **412.28 MB/s** | ✅ 200 OK |
-| Localhost Server Ingest | 50.0 MB | Localhost Unthrottled | 0.116 s | **429.53 MB/s** | ✅ 200 OK |
-| Localhost Server Ingest | 100.0 MB | Localhost Unthrottled | 0.247 s | **405.05 MB/s** | ✅ 200 OK |
-| 100 Mbps Fast Office | 1.0 MB | 100.0 Mbps Wire Rate | 0.094 s | **10.59 MB/s** | ✅ 200 OK |
-| 100 Mbps Fast Office | 5.0 MB | 100.0 Mbps Wire Rate | 0.418 s | **11.96 MB/s** | ✅ 200 OK |
-| 100 Mbps Fast Office | 10.0 MB | 100.0 Mbps Wire Rate | 0.828 s | **12.08 MB/s** | ✅ 200 OK |
-| 100 Mbps Fast Office | 25.0 MB | 100.0 Mbps Wire Rate | 2.069 s | **12.08 MB/s** | ✅ 200 OK |
-| 100 Mbps Fast Office | 50.0 MB | 100.0 Mbps Wire Rate | 4.118 s | **12.14 MB/s** | ✅ 200 OK |
-| 100 Mbps Fast Office | 100.0 MB | 100.0 Mbps Wire Rate | 8.234 s | **12.14 MB/s** | ✅ 200 OK |
-| 20 Mbps Remote Worker | 1.0 MB | 20.0 Mbps Wire Rate | 0.411 s | **2.43 MB/s** | ✅ 200 OK |
-| 20 Mbps Remote Worker | 5.0 MB | 20.0 Mbps Wire Rate | 2.014 s | **2.48 MB/s** | ✅ 200 OK |
-| 20 Mbps Remote Worker | 10.0 MB | 20.0 Mbps Wire Rate | 4.024 s | **2.48 MB/s** | ✅ 200 OK |
-| 20 Mbps Remote Worker | 25.0 MB | 20.0 Mbps Wire Rate | 10.058 s | **2.49 MB/s** | ✅ 200 OK |
-| 20 Mbps Remote Worker | 50.0 MB | 20.0 Mbps Wire Rate | 20.105 s | **2.49 MB/s** | ✅ 200 OK |
-| 20 Mbps Remote Worker | 100.0 MB | 20.0 Mbps Wire Rate | 40.271 s | **2.48 MB/s** | ✅ 200 OK |
-| 10 Mbps Cellular / Hotspot | 1.0 MB | 10.0 Mbps Wire Rate | 0.812 s | **1.23 MB/s** | ✅ 200 OK |
-| 10 Mbps Cellular / Hotspot | 5.0 MB | 10.0 Mbps Wire Rate | 4.019 s | **1.24 MB/s** | ✅ 200 OK |
-| 10 Mbps Cellular / Hotspot | 10.0 MB | 10.0 Mbps Wire Rate | 8.044 s | **1.24 MB/s** | ✅ 200 OK |
-| 10 Mbps Cellular / Hotspot | 25.0 MB | 10.0 Mbps Wire Rate | 20.079 s | **1.25 MB/s** | ✅ 200 OK |
-| 10 Mbps Cellular / Hotspot | 50.0 MB | 10.0 Mbps Wire Rate | 40.115 s | **1.25 MB/s** | ✅ 200 OK |
-| 10 Mbps Cellular / Hotspot | 100.0 MB | 10.0 Mbps Wire Rate | 80.251 s | **1.25 MB/s** | ✅ 200 OK |
+| Localhost Server Ingest | 1.0 MB | Localhost Unthrottled | 0.011 s | **92.12 MB/s** | ✅ 200 OK |
+| Localhost Server Ingest | 5.0 MB | Localhost Unthrottled | 0.014 s | **357.78 MB/s** | ✅ 200 OK |
+| Localhost Server Ingest | 10.0 MB | Localhost Unthrottled | 0.021 s | **478.46 MB/s** | ✅ 200 OK |
+| Localhost Server Ingest | 25.0 MB | Localhost Unthrottled | 0.052 s | **485.00 MB/s** | ✅ 200 OK |
+| Localhost Server Ingest | 50.0 MB | Localhost Unthrottled | 0.097 s | **515.63 MB/s** | ✅ 200 OK |
+| Localhost Server Ingest | 100.0 MB | Localhost Unthrottled | 0.205 s | **488.44 MB/s** | ✅ 200 OK |
+| 100 Mbps Fast Office | 1.0 MB | 100.0 Mbps Wire Rate | 0.090 s | **11.11 MB/s** | ✅ 200 OK |
+| 100 Mbps Fast Office | 5.0 MB | 100.0 Mbps Wire Rate | 0.413 s | **12.09 MB/s** | ✅ 200 OK |
+| 100 Mbps Fast Office | 10.0 MB | 100.0 Mbps Wire Rate | 0.825 s | **12.11 MB/s** | ✅ 200 OK |
+| 100 Mbps Fast Office | 25.0 MB | 100.0 Mbps Wire Rate | 2.054 s | **12.17 MB/s** | ✅ 200 OK |
+| 100 Mbps Fast Office | 50.0 MB | 100.0 Mbps Wire Rate | 4.103 s | **12.19 MB/s** | ✅ 200 OK |
+| 100 Mbps Fast Office | 100.0 MB | 100.0 Mbps Wire Rate | 8.287 s | **12.07 MB/s** | ✅ 200 OK |
+| 20 Mbps Remote Worker | 1.0 MB | 20.0 Mbps Wire Rate | 0.414 s | **2.42 MB/s** | ✅ 200 OK |
+| 20 Mbps Remote Worker | 5.0 MB | 20.0 Mbps Wire Rate | 2.017 s | **2.48 MB/s** | ✅ 200 OK |
+| 20 Mbps Remote Worker | 10.0 MB | 20.0 Mbps Wire Rate | 4.026 s | **2.48 MB/s** | ✅ 200 OK |
+| 20 Mbps Remote Worker | 25.0 MB | 20.0 Mbps Wire Rate | 10.066 s | **2.48 MB/s** | ✅ 200 OK |
+| 20 Mbps Remote Worker | 50.0 MB | 20.0 Mbps Wire Rate | 20.112 s | **2.49 MB/s** | ✅ 200 OK |
+| 20 Mbps Remote Worker | 100.0 MB | 20.0 Mbps Wire Rate | 40.227 s | **2.49 MB/s** | ✅ 200 OK |
+| 10 Mbps Cellular / Hotspot | 1.0 MB | 10.0 Mbps Wire Rate | 0.815 s | **1.23 MB/s** | ✅ 200 OK |
+| 10 Mbps Cellular / Hotspot | 5.0 MB | 10.0 Mbps Wire Rate | 4.017 s | **1.24 MB/s** | ✅ 200 OK |
+| 10 Mbps Cellular / Hotspot | 10.0 MB | 10.0 Mbps Wire Rate | 8.034 s | **1.24 MB/s** | ✅ 200 OK |
+| 10 Mbps Cellular / Hotspot | 25.0 MB | 10.0 Mbps Wire Rate | 20.062 s | **1.25 MB/s** | ✅ 200 OK |
+| 10 Mbps Cellular / Hotspot | 50.0 MB | 10.0 Mbps Wire Rate | 40.118 s | **1.25 MB/s** | ✅ 200 OK |
+| 10 Mbps Cellular / Hotspot | 100.0 MB | 10.0 Mbps Wire Rate | 80.272 s | **1.25 MB/s** | ✅ 200 OK |
 
 ---
 
