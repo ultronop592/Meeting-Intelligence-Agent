@@ -13,6 +13,7 @@ from agents.extraction import extract_information
 from agents.summary import generate_summary
 from agents.transcription import transcribe_audio
 from agents.verifier import verify_extractions
+from core.event_loop import MAIN_LOOP, get_main_loop
 from core.config import settings
 from core.file_cleanup import delete_audio_file
 from db.database import get_job_checkpoint, save_job_checkpoint, save_to_database, update_job_heartbeat
@@ -357,6 +358,7 @@ async def arun_meeting_agent(
     Integration tools (Jira, Slack, Calendar, Email) are dispatched separately
     via Human-in-the-Loop review after the meeting summary is inspected.
     """
+    MAIN_LOOP.set(asyncio.get_running_loop())
     start_time = time.time()
     initial_state = AgentState(
         audio_file_path=audio_file_path,
