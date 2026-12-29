@@ -32,9 +32,9 @@ def _get_system_prompt() -> str:
     return _SYSTEM_PROMPT_TEMPLATE.format(schema=json.dumps(schema, indent=2))
 
 
-# Maximum words sent to the extraction LLM per section — longer transcripts
-# are split into overlapping sections and merged without trimming the middle.
-_EXTRACTION_MAX_WORDS = int(os.environ.get("EXTRACTION_MAX_WORDS", 12_000))
+# Maximum words sent to the extraction LLM per section — keeps each section
+# (~3500 words ≈ 4.5-5.5k tokens with schema) within Groq on-demand TPM limits.
+_EXTRACTION_MAX_WORDS = int(os.environ.get("EXTRACTION_MAX_WORDS", 3_500))
 _EXTRACTION_OVERLAP_WORDS = int(os.environ.get("EXTRACTION_OVERLAP_WORDS", 200))
 
 
