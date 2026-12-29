@@ -29,15 +29,33 @@ def _get_system_prompt() -> str:
     return _SYSTEM_PROMPT_TEMPLATE.format(schema=json.dumps(schema, indent=2))
 
 
+def _compact_transcript_excerpt(transcript: str | None, max_chars: int = 10000) -> str:
+    """Keep summary input within LLM TPM limits (~3.5k-5k tokens total) by
+    sampling start, middle, and end of very long transcripts alongside the
+    full pre-extracted action items, decisions, participants, and topics.
+    """
+    text = (transcript or "").strip()
+    if len(text) <= max_chars:
+        return text
+    part = max_chars // 3
+    mid_start = max(0, (len(text) - part) // 2)
+    return (
+        f"{text[:part]}\n...[middle excerpt]...\n"
+        f"{text[mid_start:mid_start + part]}\n...[ending excerpt]...\n"
+        f"{text[-part:]}"
+    )
+
+
 def _build_user_message(state: AgentState) -> str:
     ext = state.extraction
     action_items = [f"- {i.description} (owner: {i.owner}, due: {i.due_date}, priority: {i.priority.value})" for i in (ext.action_items if ext else [])]
     decisions = [f"- {d.description}" for d in (ext.decisions if ext else [])]
     participants = ", ".join(ext.participants) if ext and ext.participants else "Not identified"
     topics = ", ".join(ext.key_topics) if ext and ext.key_topics else "Not identified"
+    transcript_excerpt = _compact_transcript_excerpt(state.transcript)
 
     return (
-        f"FULL TRANSCRIPT:\n{state.transcript}\n\n"
+        f"TRANSCRIPT EXCERPT:\n{transcript_excerpt}\n\n"
         "PRE-EXTRACTED DATA:\n"
         f"ACTION ITEMS:\n{chr(10).join(action_items) if action_items else '- None'}\n\n"
         f"DECISIONS:\n{chr(10).join(decisions) if decisions else '- None'}\n\n"
