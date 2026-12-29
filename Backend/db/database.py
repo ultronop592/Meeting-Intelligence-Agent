@@ -558,6 +558,10 @@ async def save_job_checkpoint(
             await s.rollback()
 
 
+# Chunks finish in parallel; without this, concurrent JSON updates overwrite each other.
+_chunk_checkpoint_lock = asyncio.Lock()
+
+
 async def save_chunk_checkpoint(
     job_id: str,
     chunk_idx: int,
