@@ -252,7 +252,7 @@ def execute_with_llm_fallback(
         raise
     except APIError as exc:
         status_code = getattr(exc, "status_code", None)
-        if status_code in (429, 500, 502, 503, 504) and fallback and fallback != primary_model:
+        if status_code in (413, 429, 500, 502, 503, 504) and fallback and fallback != primary_model:
             logger.warning(
                 "Primary LLM (%s) failed with APIError HTTP %s. Cascading fallback to %s.",
                 primary_model,
