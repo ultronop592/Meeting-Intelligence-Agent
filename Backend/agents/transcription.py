@@ -50,7 +50,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -64,14 +66,35 @@ from models.schemas import AgentState
 
 logger = logging.getLogger(__name__)
 
-WHISPER_MODEL = "whisper-large-v3"
+WHISPER_MODEL = getattr(settings, "groq_whisper_model", "whisper-large-v3")
 SUPPORTED_FORMATS = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".webm", ".mp4"}
+
+
+def get_whisper_model() -> str:
+    """Return configured Groq Whisper model (GROQ_WHISPER_MODEL env or settings)."""
+    env_val = (os.environ.get("GROQ_WHISPER_MODEL") or "").strip()
+    return env_val or getattr(settings, "groq_whisper_model", WHISPER_MODEL) or "whisper-large-v3"
 MAX_FILE_SIZE_BYTES = settings.max_upload_size_bytes
 MAX_GROQ_TRANSCRIPTION_BYTES = settings.groq_transcription_max_bytes
 
-# Duration of each audio chunk when splitting large files (seconds).
-# 10 min @ 128 kbps MP3 ≈ 9.6 MB — well under Groq's 25 MB limit.
+# Default duration of each audio chunk when splitting audio (seconds): 5 min = 300s.
 CHUNK_DURATION_SECONDS = settings.audio_chunk_duration_seconds
+
+
+def get_chunk_duration_seconds() -> int:
+    """Return configured audio chunk duration in seconds (default 300s = 5 min)."""
+    raw = (os.environ.get("AUDIO_CHUNK_DURATION_SECONDS") or "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return int(getattr(settings, "audio_chunk_duration_seconds", 300) or 300)
+
+
+def get_transcription_concurrency() -> int:
+    """Return configured parallel chunk transcription concurrency (default 3)."""
+    raw = (os.environ.get("TRANSCRIPTION_CONCURRENCY") or "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return int(getattr(settings, "transcription_concurrency", 3) or 3)
 
 
 # =============================================================================
@@ -107,31 +130,174 @@ def _validate_audio_file(file_path: str) -> Path:
 
 
 # =============================================================================
-# Whisper API call (with retry-after aware RateLimitError handling)
+# Whisper API call (with RPM/ASPH rate limiter + retry-after aware handling)
 # =============================================================================
 
-def _extract_retry_after_seconds(exc: RateLimitError, attempt: int) -> float:
-    """Parse Retry-After header from a 429 RateLimitError, with exponential fallback."""
+class WhisperRateLimiter:
+    """Thread-safe sliding-window rate limiter for Groq Whisper RPM and ASPH caps."""
+
+    def __init__(
+        self,
+        rpm: int | None = None,
+        asph: int | None = None,
+        max_wait_seconds: float = 120.0,
+    ) -> None:
+        self._rpm = rpm
+        self._asph = asph
+        self._max_wait_seconds = max_wait_seconds
+        self._lock = threading.Lock()
+        self._req_timestamps: deque[float] = deque()
+        self._asph_window: deque[tuple[float, float]] = deque()
+        self._cooldown_until: float = 0.0
+
+    def _effective_rpm(self) -> int:
+        if self._rpm is not None:
+            return max(1, self._rpm)
+        raw = (os.environ.get("GROQ_WHISPER_RPM") or "").strip()
+        if raw.isdigit() and int(raw) > 0:
+            return int(raw)
+        return max(1, int(getattr(settings, "groq_whisper_rpm", 20) or 20))
+
+    def _effective_asph(self) -> int:
+        if self._asph is not None:
+            return max(60, self._asph)
+        raw = (os.environ.get("GROQ_WHISPER_ASPH") or "").strip()
+        if raw.isdigit() and int(raw) > 0:
+            return int(raw)
+        return max(60, int(getattr(settings, "groq_whisper_asph", 1800) or 1800))
+
+    def notify_rate_limit(self, wait_seconds: float) -> None:
+        """Push back all worker threads cleanly when Groq returns 429 or 413 ASPH."""
+        with self._lock:
+            target = time.monotonic() + min(max(wait_seconds, 0.5), self._max_wait_seconds)
+            if target > self._cooldown_until:
+                self._cooldown_until = target
+
+    def acquire(self, chunk_audio_seconds: float = 0.0, enforce_asph: bool = False) -> float:
+        """Block only as long as needed to respect cooldowns, RPM (60s), and optional local ASPH (3600s).
+
+        Returns total seconds waited.
+        """
+        waited_total = 0.0
+        rpm = self._effective_rpm()
+        asph = self._effective_asph()
+
+        while True:
+            sleep_for = 0.0
+            with self._lock:
+                now = time.monotonic()
+
+                # 1. Server-driven cooldown (from 429/413 Retry-After)
+                if self._cooldown_until > now:
+                    sleep_for = max(sleep_for, self._cooldown_until - now)
+
+                # 2. Sliding 60s RPM window
+                while self._req_timestamps and (now - self._req_timestamps[0]) >= 60.0:
+                    self._req_timestamps.popleft()
+                if len(self._req_timestamps) >= rpm:
+                    rpm_wait = 60.0 - (now - self._req_timestamps[0]) + 0.05
+                    sleep_for = max(sleep_for, rpm_wait)
+
+                # 3. Sliding 3600s ASPH window (when local proactive enforcement is active)
+                while self._asph_window and (now - self._asph_window[0][0]) >= 3600.0:
+                    self._asph_window.popleft()
+                if enforce_asph and chunk_audio_seconds > 0:
+                    used_secs = sum(dur for _, dur in self._asph_window)
+                    if used_secs + chunk_audio_seconds > asph and self._asph_window:
+                        needed = (used_secs + chunk_audio_seconds) - asph
+                        acc = 0.0
+                        release_ts = now
+                        for ts, dur in self._asph_window:
+                            acc += dur
+                            release_ts = ts
+                            if acc >= needed:
+                                break
+                        asph_wait = min(3600.0 - (now - release_ts) + 0.05, self._max_wait_seconds)
+                        sleep_for = max(sleep_for, asph_wait)
+
+                if sleep_for <= 0.0:
+                    self._req_timestamps.append(now)
+                    if chunk_audio_seconds > 0:
+                        self._asph_window.append((now, float(chunk_audio_seconds)))
+                    return round(waited_total, 3)
+
+            sleep_for = min(sleep_for, self._max_wait_seconds)
+            logger.info("WhisperRateLimiter: pacing request, sleeping %.2fs (rpm=%d)", sleep_for, rpm)
+            before_sleep = time.monotonic()
+            time.sleep(sleep_for)
+            after_sleep = time.monotonic()
+            waited_total += sleep_for
+            # If time.sleep is mocked in tests (wall clock didn't advance), avoid busy-spin
+            if (after_sleep - before_sleep) < (sleep_for * 0.5):
+                with self._lock:
+                    self._cooldown_until = 0.0
+                    self._req_timestamps.clear()
+                    self._asph_window.clear()
+
+
+_whisper_rate_limiter = WhisperRateLimiter()
+
+
+def _parse_wait_from_error_message(message: str) -> Optional[float]:
+    """Parse Groq's 'Please try again in 1m12.5s' or 'in 4.2s' duration text."""
+    if not message:
+        return None
+    m = re.search(r"try again in\s+(?:(\d+)m)?\s*([0-9]+(?:\.[0-9]+)?)s", message, flags=re.IGNORECASE)
+    if m:
+        mins = float(m.group(1) or 0.0)
+        secs = float(m.group(2) or 0.0)
+        total = mins * 60.0 + secs
+        if total > 0:
+            return total
+    return None
+
+
+def _extract_retry_after_seconds(exc: Exception, attempt: int) -> float:
+    """Parse Retry-After header or Groq error body from 429/413 rate limits."""
     fallback = float(min(2 ** attempt, 30))
     resp = getattr(exc, "response", None)
     headers = getattr(resp, "headers", None) if resp is not None else None
     if headers:
-        raw = headers.get("retry-after") or headers.get("Retry-After")
+        raw = (
+            headers.get("retry-after")
+            or headers.get("Retry-After")
+            or headers.get("x-ratelimit-reset-requests")
+            or headers.get("x-ratelimit-reset-audio-seconds")
+        )
         if raw is not None:
+            raw_s = str(raw).strip()
             try:
-                val = float(str(raw).strip())
+                val = float(raw_s.rstrip("s"))
                 if val > 0:
                     return min(val, 60.0)
             except (TypeError, ValueError):
                 pass
+    parsed_msg = _parse_wait_from_error_message(str(exc))
+    if parsed_msg is not None:
+        return min(parsed_msg, 60.0)
     return fallback
 
 
-def _call_with_retry_after(fn: Callable[[], Any], max_attempts: Optional[int] = None) -> Any:
-    """Execute *fn*, retrying on 429 (honouring Retry-After) and transient errors."""
+def _is_whisper_rate_limit_api_error(exc: APIError) -> bool:
+    """Return True if an APIError represents HTTP 429 or 413 rate_limit_exceeded."""
+    status_code = getattr(exc, "status_code", None)
+    if status_code == 429:
+        return True
+    if status_code == 413 and "rate_limit_exceeded" in str(exc).lower():
+        return True
+    return False
+
+
+def _call_with_retry_after(
+    fn: Callable[[], Any],
+    max_attempts: Optional[int] = None,
+    chunk_audio_seconds: float = 0.0,
+) -> Any:
+    """Execute *fn*, respecting RPM rate limits and 429/413 Retry-After up to max_attempts."""
     attempts = max(1, int(max_attempts or getattr(settings, "whisper_max_retries", 5)))
     last_exc: Exception | None = None
     for attempt in range(1, attempts + 1):
+        _whisper_rate_limiter.acquire(chunk_audio_seconds=chunk_audio_seconds)
         try:
             return fn()
         except RateLimitError as exc:
@@ -139,11 +305,23 @@ def _call_with_retry_after(fn: Callable[[], Any], max_attempts: Optional[int] = 
             if attempt >= attempts:
                 raise
             delay = _extract_retry_after_seconds(exc, attempt)
+            _whisper_rate_limiter.notify_rate_limit(delay)
             logger.warning(
-                "Whisper 429 RateLimitError (attempt %d/%d); sleeping %.2fs (retry-after)",
+                "Whisper 429 RateLimitError (attempt %d/%d); next acquire will pause %.2fs (retry-after)",
                 attempt, attempts, delay,
             )
-            time.sleep(delay)
+        except APIError as exc:
+            if not _is_whisper_rate_limit_api_error(exc):
+                raise
+            last_exc = exc
+            if attempt >= attempts:
+                raise
+            delay = _extract_retry_after_seconds(exc, attempt)
+            _whisper_rate_limiter.notify_rate_limit(delay)
+            logger.warning(
+                "Whisper rate-limit APIError HTTP %s (attempt %d/%d); next acquire will pause %.2fs",
+                getattr(exc, "status_code", "?"), attempt, attempts, delay,
+            )
         except (APIConnectionError, APITimeoutError) as exc:
             last_exc = exc
             if attempt >= attempts:
@@ -160,10 +338,11 @@ def _call_with_retry_after(fn: Callable[[], Any], max_attempts: Optional[int] = 
 
 def _call_whisper_api(client: Groq, audio_path: Path) -> str:
     """Call Whisper and return plain-text transcript."""
+    whisper_model = get_whisper_model()
     def _do_call() -> str:
         with open(audio_path, "rb") as audio_file:
             response = client.audio.transcriptions.create(
-                model=WHISPER_MODEL,
+                model=whisper_model,
                 file=audio_file,
                 response_format="text",
                 language="en",
@@ -352,11 +531,12 @@ def _call_whisper_verbose(client: Groq, audio_path: Path) -> VerboseTranscriptio
       - Each item is {"text": str, "start": float, "end": float}
       - .words contains [{"word": str, "start": float, "end": float}]
     """
+    whisper_model = get_whisper_model()
     def _do_call():
         with open(audio_path, "rb") as audio_file:
             try:
                 return client.audio.transcriptions.create(
-                    model=WHISPER_MODEL,
+                    model=whisper_model,
                     file=audio_file,
                     response_format="verbose_json",
                     timestamp_granularities=["word", "segment"],
@@ -369,7 +549,7 @@ def _call_whisper_verbose(client: Groq, audio_path: Path) -> VerboseTranscriptio
                 )
                 audio_file.seek(0)
                 return client.audio.transcriptions.create(
-                    model=WHISPER_MODEL,
+                    model=whisper_model,
                     file=audio_file,
                     response_format="verbose_json",
                     language="en",
@@ -612,20 +792,21 @@ def _split_audio_with_ffmpeg(
     use_copy = (audio_path.name == "speech.mp3") if copy_codec is None else copy_codec
     codec_args = ["-c:a", "copy"] if use_copy else ["-vn", "-c:a", "libmp3lame", "-b:a", "64k"]
 
+    chunk_dur = get_chunk_duration_seconds()
     total_duration = _get_audio_duration_seconds(audio_path)
     search_window = float(getattr(settings, "audio_chunk_silence_window_seconds", 30))
     silences = _detect_silence_intervals(audio_path)
     cut_points = _compute_smart_cut_points(
         total_duration,
-        target_chunk_duration=CHUNK_DURATION_SECONDS,
+        target_chunk_duration=float(chunk_dur),
         search_window=search_window,
         silences=silences,
     )
 
     if cut_points:
         logger.info(
-            "Using silence-aware cut points near pauses: %s (total: %.1fs, copy_codec=%s)",
-            cut_points, total_duration, use_copy,
+            "Using silence-aware cut points near pauses: %s (total: %.1fs, chunk_dur=%ds, copy_codec=%s)",
+            cut_points, total_duration, chunk_dur, use_copy,
         )
         cmd = [
             "ffmpeg",
@@ -643,7 +824,7 @@ def _split_audio_with_ffmpeg(
             "ffmpeg",
             "-i", str(audio_path),
             "-f", "segment",
-            "-segment_time", str(CHUNK_DURATION_SECONDS),
+            "-segment_time", str(chunk_dur),
             *codec_args,
             "-reset_timestamps", "1",
             output_pattern,
@@ -665,11 +846,20 @@ def _split_audio_with_ffmpeg(
             "The audio file may be corrupt or in an unsupported container."
         )
 
-    # Cache computed cut offsets for accurate timestamp mapping
+    # Measure actual chunk durations when available so -c:a copy frame-boundary
+    # rounding never causes timestamp drift across chunks.
     offsets = [0.0] + cut_points
+    measured_durs = [_get_audio_duration_seconds(c) for c in chunks] if len(chunks) > 1 else []
+    use_measured = bool(measured_durs) and all(d > 0.0 for d in measured_durs[:-1])
+
+    running_offset = 0.0
     for i, c in enumerate(chunks):
-        c_offset = offsets[i] if i < len(offsets) else i * CHUNK_DURATION_SECONDS
-        _CHUNK_OFFSETS_CACHE[str(c)] = float(c_offset)
+        if use_measured:
+            _CHUNK_OFFSETS_CACHE[str(c)] = round(running_offset, 3)
+            running_offset += measured_durs[i]
+        else:
+            c_offset = offsets[i] if i < len(offsets) else i * chunk_dur
+            _CHUNK_OFFSETS_CACHE[str(c)] = float(c_offset)
 
     chunk_sizes = [f"{c.stat().st_size / (1024*1024):.1f} MB" for c in chunks]
     logger.info(
@@ -715,9 +905,8 @@ def _transcribe_in_chunks(
             "(Windows: winget install ffmpeg  |  macOS: brew install ffmpeg)"
         )
 
-    env_concurrency = os.environ.get("TRANSCRIPTION_CONCURRENCY")
-    default_concurrency = int(env_concurrency) if (env_concurrency and env_concurrency.isdigit()) else getattr(settings, "transcription_concurrency", 4)
-    concurrency_limit = concurrency or default_concurrency
+    chunk_dur = get_chunk_duration_seconds()
+    concurrency_limit = concurrency or get_transcription_concurrency()
     saved_map: dict[int, dict] = {}
     if completed_chunks:
         for k, v in completed_chunks.items():
@@ -733,7 +922,7 @@ def _transcribe_in_chunks(
         # Resolve time offsets for each chunk
         chunk_offsets: list[float] = []
         for i, c in enumerate(chunks):
-            offset = _CHUNK_OFFSETS_CACHE.get(str(c), getattr(c, "_time_offset", float(i * CHUNK_DURATION_SECONDS)))
+            offset = _CHUNK_OFFSETS_CACHE.get(str(c), getattr(c, "_time_offset", float(i * chunk_dur)))
             chunk_offsets.append(offset)
 
         def _worker_transcribe_chunk(item: tuple[int, Path, float]) -> tuple[int, list[str], list[dict], list[dict]]:
@@ -941,6 +1130,12 @@ def transcribe_audio(state: AgentState) -> dict:
             working_path, extracted_mp3, extraction_s = _extract_speech_mp3(audio_path, speech_tmp_dir)
             _emit_stage("transcribing", timing_key="extraction_seconds", duration_s=extraction_s)
             file_size = working_path.stat().st_size
+            chunk_dur = get_chunk_duration_seconds()
+            audio_duration = _get_audio_duration_seconds(working_path)
+            needs_chunking = (
+                file_size > MAX_GROQ_TRANSCRIPTION_BYTES
+                or (audio_duration > chunk_dur and _ffmpeg_available())
+            )
 
             # ------------------------------------------------------------------
             # Step A: Run speaker diarization on the FULL audio (before chunking)
@@ -949,13 +1144,15 @@ def transcribe_audio(state: AgentState) -> dict:
             raw_words: list[dict] = []
 
             # ------------------------------------------------------------------
-            # Step B: Transcription — chunked for large files, direct for small
+            # Step B: Transcription — chunked by size OR >5m duration, else direct
             # ------------------------------------------------------------------
-            if file_size > MAX_GROQ_TRANSCRIPTION_BYTES:
+            if needs_chunking:
                 logger.info(
-                    "File size %.2f MB exceeds Groq limit %.0f MB — using chunked transcription (extraction=%.2fs)",
+                    "Using parallel chunked transcription | size=%.2f MB | duration=%.1fs | chunk_dur=%ds | concurrency=%d | extraction=%.2fs",
                     file_size / (1024 * 1024),
-                    MAX_GROQ_TRANSCRIPTION_BYTES / (1024 * 1024),
+                    audio_duration,
+                    chunk_dur,
+                    get_transcription_concurrency(),
                     extraction_s,
                 )
                 chunk_res = _transcribe_in_chunks(
@@ -1105,7 +1302,7 @@ def transcribe_audio_chunk(
     try:
         with open(tmp_path, "rb") as f:
             kwargs: dict[str, Any] = {
-                "model": WHISPER_MODEL,
+                "model": get_whisper_model(),
                 "file": f,
                 "response_format": "text",
                 "language": "en",
