@@ -11,7 +11,13 @@ from pydantic import ValidationError
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from core.config import settings
-from core.llm_router import execute_with_llm_fallback, llm_router
+from core.llm_router import (
+    build_groq_chat_kwargs,
+    execute_with_llm_fallback,
+    llm_router,
+    log_and_handle_groq_error,
+    log_groq_completion_usage,
+)
 from models.schemas import ActionItem, AgentState, Decision, ExtractionOutput
 
 logger = logging.getLogger(__name__)
@@ -21,6 +27,14 @@ PROMPT_VERSION = "v1"
 
 _SYSTEM_PROMPT_TEMPLATE = """\
 You are an expert meeting analyst. Extract structured information from the transcript.
+
+RULES FOR ACTION ITEMS:
+- An action item MUST be a concrete task that a participant explicitly asked someone to do or agreed/committed to do.
+- A product feature, software capability, UI walkthrough, hypothetical example ("you can...", "we have...", "suppose a client..."), or demo explanation is NOT an action item.
+- If no participant explicitly requested or committed to follow-up work, return an empty list [] for action_items.
+
+RULES FOR DECISIONS:
+- A decision MUST be an explicit choice, policy, or agreement confirmed by the participants, not a passing description of how a product works.
 
 Return ONLY valid JSON that matches this schema:
 {schema}
@@ -160,17 +174,24 @@ def _deduplicate_extraction(extractions: list[ExtractionOutput]) -> ExtractionOu
     reraise=True,
 )
 def _call_extraction_llm(client: Groq, system_prompt: str, transcript: str, model: str) -> str:
-    response = client.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": f"MEETING TRANSCRIPT:\n\n{transcript}"},
-        ],
-        response_format={"type": "json_object"},
-        temperature=0.1,
-        max_tokens=4096,
-    )
-    return response.choices[0].message.content or ""
+    try:
+        kwargs = build_groq_chat_kwargs(
+            model,
+            reasoning_effort="medium",
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": f"MEETING TRANSCRIPT:\n\n{transcript}"},
+            ],
+            response_format={"type": "json_object"},
+            temperature=0.1,
+            max_tokens=4096,
+        )
+        response = client.chat.completions.create(**kwargs)
+        log_groq_completion_usage("extraction", model, response)
+        return response.choices[0].message.content or ""
+    except Exception as exc:
+        log_and_handle_groq_error("extraction", model, exc)
+        raise
 
 
 
@@ -242,7 +263,11 @@ def extract_information(state: AgentState) -> dict:
                     model,
                 ),
                 primary_model=selected_model,
-                fallback_model=settings.llm_fast_model,
+                fallback_model=(
+                    settings.llm_fallback_model
+                    if selected_model == settings.llm_fast_model
+                    else settings.llm_fast_model
+                ),
             )
             sec_elapsed = round(time.perf_counter() - sec_t0, 3)
             logger.info(
