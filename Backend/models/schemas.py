@@ -166,7 +166,7 @@ class AgentState(BaseModel):
     completed_nodes: list[str]        = Field(default_factory=list)
     # Per-node wall-clock timings in milliseconds, e.g. {"transcribe_audio": 12340}
     node_timings:    dict[str, float] = Field(default_factory=dict)
-    # Tracks the last Groq model selected by LLMRouter (e.g. "llama-3.1-8b-instant").
+    # Tracks the last Groq model selected by LLMRouter (e.g. "openai/gpt-oss-20b").
     # Updated by extraction and summary nodes on each run.
     llm_model_used:  Optional[str] = None
 
