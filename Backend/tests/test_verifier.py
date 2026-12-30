@@ -132,17 +132,18 @@ def test_verify_extractions_programmatic_grounding():
     assert summary["verified_decisions"] == 1
 
 
-def test_verify_extractions_long_transcript_end_item_supported_in_later_section(monkeypatch):
-    """Items near the end of a >18k char transcript are verified across overlapping sections."""
+def test_verify_extractions_long_transcript_unmatched_item_uses_section_search(monkeypatch):
+    """Unmatched items near the end of a long transcript send only keyword-matched excerpts, not all full sections."""
     import json
     from unittest.mock import patch
     from agents.verifier import verify_extractions
     from models.schemas import ActionItem, AgentState, Decision, ExtractionOutput, Priority
 
-    monkeypatch.setenv("VERIFIER_SECTION_CHARS", "500")
-    monkeypatch.setenv("VERIFIER_SECTION_OVERLAP", "100")
+    monkeypatch.setenv("VERIFIER_UNMATCHED_WINDOW_CHARS", "500")
+    monkeypatch.setenv("VERIFIER_UNMATCHED_STRIDE_CHARS", "250")
+    monkeypatch.setenv("VERIFIER_UNMATCHED_TOP_K", "2")
 
-    filler = "We reviewed general sprint metrics and backlog status. " * 25  # > 1200 chars
+    filler = "We reviewed general sprint metrics and backlog status. " * 40  # > 2100 chars
     end_quote = "Alice will deploy the hotfix to production by Friday."
     long_transcript = f"{filler}\nAlice: {end_quote}"
 
@@ -151,33 +152,37 @@ def test_verify_extractions_long_transcript_end_item_supported_in_later_section(
         extraction=ExtractionOutput(
             action_items=[
                 ActionItem(
-                    description="Deploy hotfix to production",
+                    # Paraphrased so Python lexical match doesn't hit; keyword 'production' matches final window
+                    description="Ship emergency production release package before weekend",
                     owner="Alice",
                     due_date="Friday",
                     priority=Priority.high,
                 )
             ],
             decisions=[
-                Decision(description="Release hotfix on Friday", context="Urgent fix")
+                # Shares 'hotfix' / 'production' keyword with the end excerpt
+                Decision(description="Execute urgent production hotfix rollout", context="Urgent fix")
             ],
             participants=["Alice"],
             key_topics=["Release"],
         ),
     )
 
-    section_calls = []
+    excerpt_calls = []
 
     def fake_verifier_llm(client, system_prompt, user_content, model):
-        section_calls.append(user_content)
+        excerpt_calls.append(user_content)
         if end_quote in user_content:
             return json.dumps({
                 "action_items_verification": [{
                     "index": 0,
                     "supported": True,
+                    "owner_supported": True,
+                    "due_date_supported": True,
                     "quote": end_quote,
                     "speaker": "Alice",
                     "timestamp": "55:10",
-                    "reasoning": "Found in final section.",
+                    "reasoning": "Found in keyword-matched excerpt.",
                 }],
                 "decisions_verification": [{
                     "index": 0,
@@ -185,7 +190,7 @@ def test_verify_extractions_long_transcript_end_item_supported_in_later_section(
                     "quote": end_quote,
                     "speaker": "Alice",
                     "timestamp": "55:10",
-                    "reasoning": "Found in final section.",
+                    "reasoning": "Found in keyword-matched excerpt.",
                 }],
             })
         return json.dumps({
@@ -196,10 +201,228 @@ def test_verify_extractions_long_transcript_end_item_supported_in_later_section(
     with patch("agents.verifier._call_verifier_llm", side_effect=fake_verifier_llm):
         result = verify_extractions(state)
 
-    assert len(section_calls) >= 3
+    # Sent only compact keyword-matched excerpt batch (not all full sections)
+    assert len(excerpt_calls) == 1
+    assert len(excerpt_calls[0]) < 1500
+    assert end_quote in excerpt_calls[0]
     verified_item = result["extraction"].action_items[0]
     assert verified_item.needs_review is False
     assert verified_item.evidence_quote == end_quote
     assert result["verification_summary"]["verified_action_items"] == 1
     assert result["verification_summary"]["verified_decisions"] == 1
+
+
+def test_verify_extractions_python_windowing_sends_only_1000_char_context(monkeypatch):
+    """Python finds quotes for matched items and sends only ±1000 chars per item in 1 batched LLM call."""
+    import json
+    from unittest.mock import patch
+    from agents.verifier import verify_extractions
+    from models.schemas import ActionItem, AgentState, ExtractionOutput, Priority
+
+    monkeypatch.setenv("VERIFIER_CONTEXT_CHARS", "1000")
+
+    filler_early = "General intro chatter about weather and schedules. " * 200  # ~10,000 chars
+    filler_late = "Unrelated closing remarks and calendar reminders. " * 200   # ~10,000 chars
+    quote1 = "Bob will migrate the payment webhook handler to v2 by Wednesday."
+    quote2 = "Carol will publish the API changelog documentation by Friday."
+    transcript = f"{filler_early}{quote1} {filler_late[:3000]} {quote2} {filler_late}"
+
+    state = AgentState(
+        transcript=transcript,
+        extraction=ExtractionOutput(
+            action_items=[
+                ActionItem(description="Migrate the payment webhook handler to v2", owner="Bob", due_date="Wednesday", priority=Priority.high),
+                ActionItem(description="Publish the API changelog documentation", owner="WrongOwner", due_date="Friday", priority=Priority.medium),
+            ],
+            decisions=[],
+            participants=["Bob", "Carol"],
+        ),
+    )
+
+    llm_prompts = []
+
+    def fake_verifier_llm(client, system_prompt, user_content, model):
+        llm_prompts.append(user_content)
+        return json.dumps({
+            "action_items_verification": [
+                {
+                    "index": 0,
+                    "supported": True,
+                    "owner_supported": True,
+                    "due_date_supported": True,
+                    "quote": quote1,
+                    "reasoning": "Task, owner Bob, and due Wednesday all match.",
+                },
+                {
+                    "index": 1,
+                    "supported": True,
+                    "owner_supported": False,
+                    "due_date_supported": True,
+                    "quote": quote2,
+                    "reasoning": "Transcript names Carol, not WrongOwner.",
+                },
+            ],
+            "decisions_verification": [],
+        })
+
+    with patch("agents.verifier._call_verifier_llm", side_effect=fake_verifier_llm):
+        result = verify_extractions(state)
+
+    # All matched items batched into 1 single call (not full 23k transcript)
+    assert len(llm_prompts) == 1
+    assert len(llm_prompts[0]) < 8000
+    assert "owner, and due_date" in llm_prompts[0]
+
+    item0, item1 = result["extraction"].action_items
+    assert item0.needs_review is False
+    assert item0.evidence_quote == quote1
+    # Item 1 has valid quote, but owner mismatch flags needs_review=True
+    assert item1.needs_review is True
+    assert "owner" in item1.verification_reasoning.lower()
+
+
+def test_single_line_transcript_never_returns_huge_evidence_quote():
+    """Single-line transcript matches return concise sentence spans, not the entire transcript."""
+    long_single_line = (
+        ("Intro sentence about quarterly KPIs. " * 40)
+        + "Ravi will finalize the invoice template before Monday morning. "
+        + ("Another unrelated sentence about office logistics. " * 40)
+    )
+    grounded, score, span = check_quote_in_transcript(
+        "finalize the invoice template before Monday", long_single_line, threshold=0.60
+    )
+    assert grounded is True
+    assert len(span) < 400
+    assert "invoice template" in span
+
+
+def test_verifier_llm_unsupported_not_overridden_by_python_quote_match():
+    """White-label and Runo regressions: when the verifier LLM says supported=False,
+    Python lexical quote matching MUST NOT override it or mark it verified."""
+    import json
+    from unittest.mock import patch
+    from agents.confidence import compute_decision_confidence
+
+    transcript = (
+        "Sometimes it happens that the counsellor does the counselling and then maybe because "
+        "of the financial reason or family reason they do not say anything about the platform version "
+        "so now Kinjal is your lead not your client.\n"
+        "Runo is for call recording.\n"
+    )
+
+    state = AgentState(
+        transcript=transcript,
+        extraction=ExtractionOutput(
+            action_items=[
+                ActionItem(
+                    description="Do not integrate Runo for call recording",
+                    owner="Unassigned",
+                    due_date="unspecified",
+                )
+            ],
+            decisions=[
+                Decision(
+                    description="Do not offer a white-label version of the platform",
+                    context="The presenter clarified that white-labeling is not provided.",
+                ),
+                Decision(
+                    description="Do not integrate Runo for call recording",
+                    context="The presenter explained that Runo is not supported.",
+                ),
+            ],
+            participants=[],
+        ),
+    )
+
+    def fake_verifier_llm(client, system_prompt, user_content, model):
+        return json.dumps({
+            "action_items_verification": [
+                {
+                    "index": 0,
+                    "supported": False,
+                    "task_supported": False,
+                    "quote": None,
+                    "reasoning": "No explicit decision to not integrate Runo.",
+                }
+            ],
+            "decisions_verification": [
+                {
+                    "index": 0,
+                    "supported": False,
+                    "task_supported": False,
+                    "quote": None,
+                    "reasoning": "No explicit statement about white-label version.",
+                },
+                {
+                    "index": 1,
+                    "supported": False,
+                    "task_supported": False,
+                    "quote": None,
+                    "reasoning": "No explicit decision to not integrate Runo.",
+                },
+            ],
+        })
+
+    with patch("agents.verifier._call_verifier_llm", side_effect=fake_verifier_llm):
+        result = verify_extractions(state)
+
+    ext = result["extraction"]
+    act = ext.action_items[0]
+    assert act.needs_review is True
+    assert act.evidence_quote is None
+    assert act.confidence < 0.70
+    assert "No explicit decision to not integrate Runo" in act.verification_reasoning
+
+    wl_dec, runo_dec = ext.decisions
+    assert wl_dec.needs_review is True
+    assert wl_dec.evidence_quote is None
+    assert wl_dec.confidence < 0.70
+    assert "white-label" in wl_dec.verification_reasoning.lower()
+
+    assert runo_dec.needs_review is True
+    assert runo_dec.evidence_quote is None
+    assert runo_dec.confidence < 0.70
+    assert "runo" in runo_dec.verification_reasoning.lower()
+
+    # Confidence scorer must NOT give 0.89 to LLM-rejected decisions
+    wl_score, _ = compute_decision_confidence(wl_dec, transcript=transcript)
+    runo_score, _ = compute_decision_confidence(runo_dec, transcript=transcript)
+    assert wl_score < 0.70
+    assert runo_score < 0.70
+
+    summary = result["verification_summary"]
+    assert summary["verified_action_items"] == 0
+    assert summary["flagged_action_items"] == 1
+    assert summary["verified_decisions"] == 0
+    assert summary["flagged_decisions"] == 2
+
+
+def test_find_relevant_excerpts_by_keyword_overlap_selects_top_windows():
+    """Keyword overlap selects only matching windows and skips unrelated filler."""
+    from agents.verifier import find_relevant_excerpts_by_keyword_overlap
+
+    filler = "General intro chatter about team lunches and coffee schedules. " * 60
+    target = "We discussed Runo call recording compatibility with SIM cards."
+    transcript = f"{filler}\n{target}\n{filler}"
+
+    windows = find_relevant_excerpts_by_keyword_overlap(
+        "Do not integrate Runo for call recording",
+        transcript,
+        window_chars=600,
+        stride_chars=300,
+        top_k=2,
+    )
+    assert 1 <= len(windows) <= 2
+    assert any(target in transcript[s:e] for s, e in windows)
+
+    # Zero-overlap query returns no windows
+    no_hits = find_relevant_excerpts_by_keyword_overlap(
+        "Deploy Kubernetes helm charts",
+        transcript,
+        window_chars=600,
+        stride_chars=300,
+        top_k=2,
+    )
+    assert no_hits == []
+
 
