@@ -28,14 +28,17 @@ class Settings(BaseSettings):
     groq_api_key: str
     groq_timeout_seconds: int = 120
     groq_transcription_max_mb: int = 24
+    groq_whisper_model: str = "whisper-large-v3"
 
     # --- Multi-LLM Routing ---------------------------------------------------
     # Fast/cheap model: used for short transcripts, compact summaries, and
     # simple Q&A keyword lookups.  Override via LLM_FAST_MODEL in .env.
-    llm_fast_model: str = "llama-3.1-8b-instant"
+    llm_fast_model: str = "openai/gpt-oss-20b"
     # Powerful model: used for long/complex transcripts and analytical Q&A.
     # Override via LLM_POWERFUL_MODEL in .env.
-    llm_powerful_model: str = "llama-3.3-70b-versatile"
+    llm_powerful_model: str = "openai/gpt-oss-120b"
+    # Cross-family fallback model when primary/fast gpt-oss models rate-limit or fail.
+    llm_fallback_model: str = "qwen/qwen3.8-27b"
     # Transcript word count cutoff: transcripts with fewer words use the fast
     # model for extraction.  Override via LLM_ROUTING_WORD_THRESHOLD in .env.
     llm_routing_word_threshold: int = 3000
@@ -105,13 +108,15 @@ class Settings(BaseSettings):
     s3_multipart_enabled: bool = True
 
     # --- Audio chunking & Parallel Transcription -----------------------------
-    # Duration of each chunk in seconds. 600 s = 10 min.
-    # At 128 kbps MP3: 10 min ≈ 9.6 MB — well under Groq's 25 MB limit.
+    # Duration of each chunk in seconds. 300 s = 5 min.
+    # At 32 kbps speech MP3: 5 min ≈ 1.2 MB — fast parallel chunks under Groq RPM/ASPH caps.
     # Requires ffmpeg to be installed on the system PATH.
-    audio_chunk_duration_seconds:       int   = 600
+    audio_chunk_duration_seconds:       int   = 300
     audio_chunk_silence_window_seconds: int   = 30
-    transcription_concurrency:          int   = 4
+    transcription_concurrency:          int   = 3
     whisper_max_retries:                int   = 5
+    groq_whisper_rpm:                   int   = 20
+    groq_whisper_asph:                  int   = 1800
 
     # --- Speaker Diarization (optional) --------------------------------------
     # Identifies WHO spoke WHEN and labels the transcript:
