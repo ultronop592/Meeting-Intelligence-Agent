@@ -103,3 +103,12 @@ def test_extract_information_long_transcript_extracts_end_items_and_dedups(monke
     assert "Finalize Q4 budget" in descriptions
     assert descriptions.count("Share roadmap slides") == 1
     assert len(ext.decisions) == 2
+
+
+def test_extraction_system_prompt_excludes_product_features_and_demos():
+    from agents.extraction import _get_system_prompt
+
+    prompt = _get_system_prompt()
+    assert "explicitly asked someone to do or agreed/committed to do" in prompt
+    assert "product feature" in prompt.lower()
+    assert "demo explanation is not an action item" in prompt.lower()
