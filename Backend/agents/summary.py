@@ -8,7 +8,13 @@ from pydantic import ValidationError
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from core.config import settings
-from core.llm_router import execute_with_llm_fallback, llm_router
+from core.llm_router import (
+    build_groq_chat_kwargs,
+    execute_with_llm_fallback,
+    llm_router,
+    log_and_handle_groq_error,
+    log_groq_completion_usage,
+)
 from models.schemas import AgentState, MeetingSummary
 
 logger = logging.getLogger(__name__)
@@ -71,17 +77,24 @@ def _build_user_message(state: AgentState) -> str:
     reraise=True,
 )
 def _call_summary_llm(client: Groq, system_prompt: str, user_message: str, model: str) -> str:
-    response = client.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_message},
-        ],
-        response_format={"type": "json_object"},
-        temperature=0.25,
-        max_tokens=4096,
-    )
-    return response.choices[0].message.content or ""
+    try:
+        kwargs = build_groq_chat_kwargs(
+            model,
+            model=model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_message},
+            ],
+            response_format={"type": "json_object"},
+            temperature=0.25,
+            max_tokens=4096,
+        )
+        response = client.chat.completions.create(**kwargs)
+        log_groq_completion_usage("summary", model, response)
+        return response.choices[0].message.content or ""
+    except Exception as exc:
+        log_and_handle_groq_error("summary", model, exc)
+        raise
 
 
 
@@ -119,7 +132,7 @@ def generate_summary(state: AgentState) -> dict:
                 model,
             ),
             primary_model=selected_model,
-            fallback_model=settings.llm_fast_model,
+            fallback_model=settings.llm_fallback_model,
         )
         sum_elapsed = round(time.perf_counter() - sum_t0, 3)
         logger.info("Summary LLM completed in %.2fs (model=%s)", sum_elapsed, model_used)
