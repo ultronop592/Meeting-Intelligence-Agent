@@ -9,7 +9,7 @@
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=for-the-badge&logo=docker&logoColor=white)
 ![Prometheus](https://img.shields.io/badge/Prometheus-Monitored-E6522C?style=for-the-badge&logo=prometheus&logoColor=white)
 ![Grafana](https://img.shields.io/badge/Grafana-Dashboards-F46800?style=for-the-badge&logo=grafana&logoColor=white)
-![Tests](https://img.shields.io/badge/Tests-244%20Passing-4CAF50?style=for-the-badge&logo=pytest&logoColor=white)
+![Tests](https://img.shields.io/badge/Tests-267%20Passing-4CAF50?style=for-the-badge&logo=pytest&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge)
 
 **A production-grade, multi-agent AI system that transcribes, understands, and acts on meeting audio — with crash recovery, hallucination elimination, hybrid RAG, cross-meeting memory, full observability, and enterprise security.**
@@ -69,10 +69,10 @@ The system was built with real production concerns in mind:
 - Checkpoint-based LangGraph pipeline resumes from the last completed node after failure
 
 ### ✅ Two-Pass Verifier & Citation Grounding
-- **Pass 1 (Extraction):** LLaMA-3.3-70B extracts action items, decisions, and commitments from the transcript
-- **Pass 2 (Verification):** A second LLM call checks every extracted item against the source transcript, requiring a verbatim evidence quote
-- Items that fail grounding are automatically filtered; citation groundedness improved from **41.5% → 98.2%**
-- Action item F1 score improved from **68.2% → 94.6%**
+- **Pass 1 (Extraction):** `openai/gpt-oss-120b` (`reasoning_effort="medium"` for long transcripts; `openai/gpt-oss-20b` for short ones) extracts concrete action items and decisions — explicitly excluding product features, UI walkthroughs, and demo explanations
+- **Pass 2 (Verification):** `openai/gpt-oss-20b` (`reasoning_effort="low"`) verifies task, owner, and due date against Python-located ±1,000-char context excerpts; unmatched items search only the top keyword-overlap windows instead of full sections
+- **Strict Non-Override Rule:** When the verifier LLM marks an item unsupported, Python quote matching never overrides it — the item is flagged `needs_review=True` with low confidence (`< 0.70`) and the LLM's reasoning preserved
+- Citation groundedness improved from **41.5% → 98.2%**; action item F1 score improved from **68.2% → 94.6%**
 
 ### 🔗 Cross-Meeting Commitment Tracking
 - Persistence layer (`CommitmentLink` model) links commitments across different meetings
@@ -98,9 +98,9 @@ The system was built with real production concerns in mind:
 - Configurable chunk size, overlap, and RRF `k` parameter
 
 ### ⚡ Dual Inference Modes
-- **Cloud (default):** Groq API — LLaMA-3.3-70B + LLaMA-3.1-8B + Whisper-large-v3 — cost: **$0.27/meeting-hour**
+- **Cloud (default):** Groq API — `openai/gpt-oss-120b` (extraction, `reasoning_effort="medium"`) + `openai/gpt-oss-20b` (verifier, summary, chat, `reasoning_effort="low"`) + configurable Whisper (`whisper-large-v3` / `whisper-large-v3-turbo`) — with 5-minute silence-aware chunking (concurrency 3) and per-call token/reasoning logging
 - **Self-hosted:** faster-whisper (local STT) + vLLM / Ollama (local LLM) — cost: **$0.035/meeting-hour**
-- `LLMRouter` selects the optimal backend per request based on latency budget and cost cap
+- `LLMRouter` selects the optimal model per request with automatic fallback and `json_validate_failed` diagnostics
 
 ### 📊 Real-Time Observability
 - **OpenTelemetry** spans instrument every LangGraph node, API handler, and DB query
@@ -144,7 +144,9 @@ All metrics are reproducible. See [🔬 Evaluation & Benchmarks](#-evaluation--b
 | p95 Saturation (50 Concurrent) | — | **3.51× baseline** | ⚠️ Saturates | `eval/load_test.py` |
 | Cost per Meeting-Hour (Cloud) | $0.85–$1.50 | **$0.27** | −68% | LLMRouter routing |
 | Cost per Meeting-Hour (Local) | N/A | **$0.035** | New mode | Self-hosted inference |
-| Test Coverage | 0 tests | **244 passing** | — | `pytest Backend/tests/` |
+| 36-min Video Pipeline (End-to-End) | 289.48s | **102.13s** | −64.7% (2.83× faster) | `transcribe_audio` (71.57s, 8 chunks) + `gpt-oss` |
+| Audio Extraction (66.74 MB MP4) | 66.74 MB | **8.28 MB MP3** | −87.6% size | `ffmpeg` 32 kbps mono speech MP3 |
+| Test Coverage | 0 tests | **267 passing** | — | `pytest Backend/tests/` |
 
 ---
 
@@ -171,10 +173,10 @@ flowchart TD
     end
 
     subgraph Pipeline["LangGraph Pipeline"]
-        N1[Transcribe\nWhisper-large-v3]
+        N1[Transcribe\nWhisper · 5-min chunks ×3]
         N2[Diarize\nSpeaker Labels]
-        N3[Extract\nLLaMA-3.3-70B]
-        N4[Verify\nTwo-Pass Grounding]
+        N3[Extract\ngpt-oss-120b · medium]
+        N4[Verify\ngpt-oss-20b · low]
         N5[Chunk & Index\npgvector + FTS]
         N6[Commit Tracker\nCross-Meeting Links]
         N7[Policy Gate\nSecurity Enforcement]
@@ -451,7 +453,7 @@ Meeting-Intelligence-Agent/
 │   │
 │   ├── agents/                     # Agent implementations
 │   ├── tools/                      # External tool connectors
-│   ├── tests/                      # 17 test files, 244 tests (all passing)
+│   ├── tests/                      # Backend test suite (267 passing)
 │   │   ├── test_observability.py   # 9 tests — OTel + Prometheus
 │   │   ├── test_commitment_tracker.py
 │   │   ├── test_chunk_retriever.py
@@ -517,7 +519,7 @@ Run `make help` to list all targets. Common workflows:
 | **Dev** | `make up` | Start all Docker Compose services |
 | **Dev** | `make down` | Stop all services |
 | **Dev** | `make build` | Rebuild Docker images |
-| **Test** | `make test` | Run all 244 tests (`pytest Backend/tests/`) |
+| **Test** | `make test` | Run all 267 tests (`pytest Backend/tests/`) |
 | **Eval** | `make eval` | Run the full offline evaluation suite |
 | **Eval** | `make eval-live` | Run evaluation against the live running server |
 | **Eval** | `make eval-calibrate` | Calibrate evaluation thresholds |
