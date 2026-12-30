@@ -26,7 +26,7 @@ USAGE
 
     # In extraction node:
     decision = router.select_model("extraction", word_count=len(transcript.split()))
-    model_name = decision.model     # e.g. "llama-3.1-8b-instant"
+    model_name = decision.model     # e.g. "openai/gpt-oss-20b"
 
     # In Q&A route:
     decision = router.select_model("query", question=question, context_length=len(context))
@@ -35,7 +35,7 @@ USAGE
 
 import logging
 from dataclasses import dataclass
-from typing import Callable, Literal, Optional, TypeVar
+from typing import Any, Callable, Literal, Optional, TypeVar
 
 from groq import APIConnectionError, APIError, APITimeoutError, RateLimitError
 
@@ -93,8 +93,9 @@ class LLMRouter:
 
     Uses settings from ``core/config.py`` so thresholds can be tuned
     via environment variables without any code changes:
-      LLM_FAST_MODEL                — default: llama-3.1-8b-instant
-      LLM_POWERFUL_MODEL            — default: llama-3.3-70b-versatile
+      LLM_FAST_MODEL                — default: openai/gpt-oss-20b
+      LLM_POWERFUL_MODEL            — default: openai/gpt-oss-120b
+      LLM_FALLBACK_MODEL            — default: qwen/qwen3.8-27b
       LLM_ROUTING_WORD_THRESHOLD    — default: 3000 words
     """
 
@@ -222,6 +223,96 @@ class LLMRouter:
 llm_router = LLMRouter()
 
 
+def is_gpt_oss_model(model: str) -> bool:
+    """Return True if *model* is an OpenAI gpt-oss reasoning model hosted on Groq."""
+    return "gpt-oss" in (model or "").lower()
+
+
+def build_groq_chat_kwargs(
+    model: str,
+    /,
+    *,
+    reasoning_effort: Optional[str] = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Build kwargs for Groq ``chat.completions.create``, setting
+    ``reasoning_effort`` via ``extra_body`` for gpt-oss models (default ``'low'``).
+    """
+    call_kwargs = dict(kwargs)
+    call_kwargs["model"] = model
+    if is_gpt_oss_model(model):
+        extra = dict(call_kwargs.get("extra_body") or {})
+        extra.setdefault("reasoning_effort", reasoning_effort or "low")
+        call_kwargs["extra_body"] = extra
+    return call_kwargs
+
+
+def extract_json_validate_failed_reason(exc: Exception) -> Optional[str]:
+    """Extract the detailed reason & failed_generation when Groq returns json_validate_failed."""
+    body = getattr(exc, "body", None)
+    err_obj = body.get("error") if isinstance(body, dict) and isinstance(body.get("error"), dict) else (body if isinstance(body, dict) else None)
+    if err_obj:
+        code = str(err_obj.get("code") or "")
+        if code == "json_validate_failed" or "json_validate_failed" in str(exc):
+            msg = str(err_obj.get("message") or "")
+            failed_gen = err_obj.get("failed_generation")
+            return f"message={msg!r} | failed_generation={failed_gen!r}"
+    err_str = str(exc)
+    if "json_validate_failed" in err_str:
+        return err_str[:600]
+    return None
+
+
+def log_groq_completion_usage(step: str, model: str, response: Any) -> tuple[int, int]:
+    """Log prompt and completion tokens (plus reasoning tokens if present) per Groq call."""
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        logger.info("[LLMUsage] step=%s | model=%s | prompt_tokens=0 | completion_tokens=0 (usage missing)", step, model)
+        return 0, 0
+
+    if isinstance(usage, dict):
+        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or 0)
+        details = usage.get("completion_tokens_details") or {}
+    else:
+        prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+        completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+        details = getattr(usage, "completion_tokens_details", None) or {}
+
+    reasoning_tokens = details.get("reasoning_tokens", 0) if isinstance(details, dict) else getattr(details, "reasoning_tokens", 0)
+    logger.info(
+        "[LLMUsage] step=%s | model=%s | prompt_tokens=%d | completion_tokens=%d | reasoning_tokens=%d",
+        step,
+        model,
+        prompt_tokens,
+        completion_tokens,
+        int(reasoning_tokens or 0),
+    )
+    try:
+        from core.observability import record_tokens_and_cost
+        record_tokens_and_cost(
+            node=step,
+            model=model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
+    except Exception:
+        pass
+    return prompt_tokens, completion_tokens
+
+
+def log_and_handle_groq_error(step: str, model: str, exc: Exception) -> None:
+    """Log the detailed reason for any json_validate_failed error before raising/falling back."""
+    reason = extract_json_validate_failed_reason(exc)
+    if reason:
+        logger.warning(
+            "[JSONValidateFailed] step=%s | model=%s | %s",
+            step,
+            model,
+            reason,
+        )
+
+
 def execute_with_llm_fallback(
     caller: Callable[[str], T],
     primary_model: str,
@@ -230,14 +321,19 @@ def execute_with_llm_fallback(
     """Execute an LLM call with automatic cascade fallback on transient or rate-limit errors.
 
     If primary_model fails with RateLimitError, APITimeoutError, APIConnectionError,
-    or a 429/500/502/503/504 APIError, it cascades to fallback_model (e.g. 70b -> 8b).
+    or a 413/429/500/502/503/504 APIError (or 400 json_validate_failed), it cascades to fallback_model.
 
     Returns:
         tuple of (result, model_actually_used)
     """
-    fallback = fallback_model or (
-        settings.llm_fast_model if primary_model != settings.llm_fast_model else None
-    )
+    if fallback_model and fallback_model != primary_model:
+        fallback = fallback_model
+    elif primary_model != settings.llm_fast_model:
+        fallback = settings.llm_fast_model
+    elif primary_model != settings.llm_fallback_model:
+        fallback = settings.llm_fallback_model
+    else:
+        fallback = None
     try:
         return caller(primary_model), primary_model
     except (RateLimitError, APITimeoutError, APIConnectionError) as exc:
@@ -252,7 +348,18 @@ def execute_with_llm_fallback(
         raise
     except APIError as exc:
         status_code = getattr(exc, "status_code", None)
-        if status_code in (413, 429, 500, 502, 503, 504) and fallback and fallback != primary_model:
+        jvf_reason = extract_json_validate_failed_reason(exc)
+        if jvf_reason:
+            logger.warning(
+                "[JSONValidateFailed] primary_model=%s | %s",
+                primary_model,
+                jvf_reason,
+            )
+        should_fallback = (
+            status_code in (413, 429, 500, 502, 503, 504)
+            or (status_code == 400 and jvf_reason is not None)
+        )
+        if should_fallback and fallback and fallback != primary_model:
             logger.warning(
                 "Primary LLM (%s) failed with APIError HTTP %s. Cascading fallback to %s.",
                 primary_model,
