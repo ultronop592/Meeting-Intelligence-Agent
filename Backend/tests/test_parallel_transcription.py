@@ -132,13 +132,13 @@ def test_parallel_chunk_transcription_execution(tmp_path):
     # 3 chunks of 0.05s in parallel should take ~0.05-0.10s, NOT sequential 0.15s
     assert elapsed < 0.14
     assert len(timed_segments) == 3
-    # Verify accurate global offsets applied (chunk 0 @ 0s, chunk 1 @ 600s, chunk 2 @ 1200s)
+    # Verify accurate global offsets applied (chunk 0 @ 0s, chunk 1 @ 300s, chunk 2 @ 600s)
     assert timed_segments[0]["start"] == 1.0
     assert timed_segments[0]["end"] == 4.0
-    assert timed_segments[1]["start"] == 601.0
-    assert timed_segments[1]["end"] == 604.0
-    assert timed_segments[2]["start"] == 1201.0
-    assert timed_segments[2]["end"] == 1204.0
+    assert timed_segments[1]["start"] == 301.0
+    assert timed_segments[1]["end"] == 304.0
+    assert timed_segments[2]["start"] == 601.0
+    assert timed_segments[2]["end"] == 604.0
 
 
 def test_global_speaker_consistency_across_chunks():
