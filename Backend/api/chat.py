@@ -389,14 +389,20 @@ async def query_agent(
     if not answer and settings.groq_api_key:
         try:
             from groq import Groq
+            from core.llm_router import build_groq_chat_kwargs, log_groq_completion_usage
             client = Groq(api_key=settings.groq_api_key, timeout=20)
-            completion = await asyncio.to_thread(
-                client.chat.completions.create,
+            groq_kwargs = build_groq_chat_kwargs(
+                settings.llm_fast_model,
                 model=settings.llm_fast_model,
                 messages=messages,
                 temperature=0.2,
                 max_tokens=800,
             )
+            completion = await asyncio.to_thread(
+                client.chat.completions.create,
+                **groq_kwargs,
+            )
+            log_groq_completion_usage("chat_query", settings.llm_fast_model, completion)
             answer = completion.choices[0].message.content.strip()
         except Exception as exc:
             logger.warning("Groq fallback query failed: %s", exc)
@@ -509,18 +515,24 @@ async def query_agent_stream(
         if not stream_succeeded and settings.groq_api_key:
             try:
                 from groq import Groq
+                from core.llm_router import build_groq_chat_kwargs, log_groq_completion_usage
                 client = Groq(api_key=settings.groq_api_key, timeout=20)
                 def create_groq_stream():
-                    return client.chat.completions.create(
+                    groq_kwargs = build_groq_chat_kwargs(
+                        settings.llm_fast_model,
                         model=settings.llm_fast_model,
                         messages=messages,
                         temperature=0.2,
                         max_tokens=800,
                         stream=True,
+                        stream_options={"include_usage": True},
                     )
+                    return client.chat.completions.create(**groq_kwargs)
                 stream = await asyncio.to_thread(create_groq_stream)
                 for chunk in stream:
-                    delta = chunk.choices[0].delta.content or ""
+                    if getattr(chunk, "usage", None):
+                        log_groq_completion_usage("chat_stream", settings.llm_fast_model, chunk)
+                    delta = chunk.choices[0].delta.content or "" if chunk.choices else ""
                     if delta:
                         stream_succeeded = True
                         collected_chunks.append(delta)
