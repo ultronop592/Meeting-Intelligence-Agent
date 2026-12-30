@@ -8,7 +8,7 @@ name: CI Test Suite
 
 jobs:
   test:
-    name: Run 244 Tests (Python ${{ matrix.python-version }})
+    name: Run 267 Tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       matrix:

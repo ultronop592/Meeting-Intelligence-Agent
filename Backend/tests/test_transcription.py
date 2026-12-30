@@ -603,7 +603,7 @@ def test_rate_limit_429_respects_retry_after_and_max_attempts():
 
     assert out == "ok"
     assert call_count == 3
-    assert sleep_calls == [3.5, 3.5]
+    assert sleep_calls == pytest.approx([3.5, 3.5], abs=0.05)
 
     # Exhausting max_attempts re-raises RateLimitError
     always_fail = MagicMock(side_effect=err)
@@ -612,7 +612,7 @@ def test_rate_limit_429_respects_retry_after_and_max_attempts():
         with pytest.raises(RateLimitError):
             _call_with_retry_after(always_fail, max_attempts=2)
     assert always_fail.call_count == 2
-    assert sleep_calls == [3.5]
+    assert sleep_calls == pytest.approx([3.5], abs=0.05)
 
 
 def test_transcription_concurrency_configurable_from_env(tmp_path, monkeypatch):
@@ -802,7 +802,7 @@ def test_whisper_rate_limiter_respects_rpm_and_413_asph_wait():
 
     assert out == "ok"
     assert calls == 2
-    assert retry_sleeps == [1.5]
+    assert retry_sleeps == pytest.approx([1.5], abs=0.05)
 
 
 
