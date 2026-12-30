@@ -32,10 +32,11 @@ logger = logging.getLogger(__name__)
 
 # Model pricing in USD per 1,000,000 tokens
 MODEL_PRICING: Dict[str, Dict[str, float]] = {
-    "llama-3.3-70b-versatile": {"input": 0.59, "output": 0.79},
-    "llama-3.1-70b-versatile": {"input": 0.59, "output": 0.79},
-    "llama-3.1-8b-instant":    {"input": 0.05, "output": 0.08},
+    "openai/gpt-oss-120b":     {"input": 0.15, "output": 0.60},
+    "openai/gpt-oss-20b":      {"input": 0.075, "output": 0.30},
+    "qwen/qwen3.8-27b":        {"input": 0.20, "output": 0.50},
     "whisper-large-v3":        {"minute": 0.006},  # $0.006 per minute
+    "whisper-large-v3-turbo":  {"minute": 0.003},  # $0.003 per minute
     "default":                 {"input": 0.20, "output": 0.50},
 }
 
