@@ -61,12 +61,12 @@ def test_record_tokens_and_cost_llm():
     """Verify token pricing calculations for LLM text tokens."""
     cost = record_tokens_and_cost(
         node="extraction",
-        model="llama-3.3-70b-versatile",
+        model="openai/gpt-oss-120b",
         prompt_tokens=1_000_000,
         completion_tokens=1_000_000,
     )
-    # 0.59 input + 0.79 output = 1.38 USD
-    assert cost == 1.38
+    # 0.15 input + 0.60 output = 0.75 USD
+    assert cost == 0.75
 
 
 def test_record_tokens_and_cost_audio():
