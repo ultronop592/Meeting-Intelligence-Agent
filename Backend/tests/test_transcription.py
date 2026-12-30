@@ -678,5 +678,134 @@ def test_transcribe_audio_resumes_from_checkpoint_chunk_transcripts(tmp_path):
     assert "Chunk one new." in result["transcript"]
 
 
+# =============================================================================
+# Task 4: Configurable Whisper model via GROQ_WHISPER_MODEL
+# =============================================================================
+
+def test_whisper_model_configurable_from_env(tmp_path, monkeypatch):
+    """GROQ_WHISPER_MODEL overrides the model passed to Groq audio transcriptions."""
+    from agents.transcription import _call_whisper_api, _call_whisper_verbose, get_whisper_model
+
+    audio = tmp_path / "sample.mp3"
+    audio.write_bytes(b"mp3-bytes")
+
+    monkeypatch.setenv("GROQ_WHISPER_MODEL", "whisper-large-v3-turbo")
+    assert get_whisper_model() == "whisper-large-v3-turbo"
+
+    mock_client = MagicMock()
+    mock_client.audio.transcriptions.create.return_value = "turbo text"
+    out = _call_whisper_api(mock_client, audio)
+    assert out == "turbo text"
+    assert mock_client.audio.transcriptions.create.call_args.kwargs["model"] == "whisper-large-v3-turbo"
+
+    mock_client.audio.transcriptions.create.reset_mock()
+    mock_client.audio.transcriptions.create.return_value = {"segments": [{"text": "hello", "start": 0.0, "end": 1.0}], "words": []}
+    _call_whisper_verbose(mock_client, audio)
+    assert mock_client.audio.transcriptions.create.call_args.kwargs["model"] == "whisper-large-v3-turbo"
+
+
+# =============================================================================
+# Task 5: 5-min duration chunking (<24 MB), concurrency 3, RPM/ASPH limits,
+#         timestamps & speaker label consistency
+# =============================================================================
+
+def test_transcribe_audio_chunks_by_5min_duration_even_under_24mb(tmp_path):
+    """Files < 24 MB still chunk into 5-min (300s) segments if duration > 300s, keeping timestamps & speakers."""
+    small_mp3 = tmp_path / "meeting_36m.mp3"
+    small_mp3.write_bytes(b"small-8mb-placeholder")  # way under 24 MB
+
+    c0 = tmp_path / "chunk_000.mp3"
+    c1 = tmp_path / "chunk_001.mp3"
+    c0.write_bytes(b"c0")
+    c1.write_bytes(b"c1")
+
+    state = AgentState(audio_file_path=str(small_mp3), audio_filename="meeting_36m.mp3")
+
+    from agents.transcription import VerboseTranscriptionResult
+
+    def fake_verbose(client, path):
+        if path == c0:
+            return VerboseTranscriptionResult(
+                [{"text": "Hello from start.", "start": 1.0, "end": 4.0}],
+                [{"word": "Hello", "start": 1.0, "end": 1.5}],
+            )
+        return VerboseTranscriptionResult(
+            [{"text": "Wrap up at five minutes.", "start": 2.0, "end": 5.0}],
+            [{"word": "Wrap", "start": 2.0, "end": 2.5}],
+        )
+
+    speaker_turns = [
+        {"speaker": "SPEAKER_00", "start": 0.0, "end": 20.0},
+        {"speaker": "SPEAKER_01", "start": 295.0, "end": 320.0},
+    ]
+
+    with patch("agents.transcription._extract_speech_mp3", return_value=(small_mp3, True, 0.2)), \
+         patch("agents.transcription._get_audio_duration_seconds", return_value=500.0), \
+         patch("agents.transcription._ffmpeg_available", return_value=True), \
+         patch("agents.transcription._split_audio_with_ffmpeg", return_value=[c0, c1]), \
+         patch("agents.transcription._try_diarize", return_value=speaker_turns), \
+         patch("agents.transcription._call_whisper_verbose", side_effect=fake_verbose):
+        res = transcribe_audio(state)
+
+    assert "Hello from start." in res["transcript"]
+    assert "Wrap up at five minutes." in res["transcript"]
+    # Word in chunk 1 gets 300s offset and matches SPEAKER_01 at 302.0s
+    words = res["transcript_words"]
+    assert words[0]["speaker"] == "SPEAKER_00" and words[0]["start"] == 1.0
+    assert words[1]["speaker"] == "SPEAKER_01" and words[1]["start"] == 302.0
+    assert "SPEAKER_00: Hello from start." in res["diarized_transcript"]
+    assert "SPEAKER_01: Wrap up at five minutes." in res["diarized_transcript"]
+
+
+def test_whisper_rate_limiter_respects_rpm_and_413_asph_wait():
+    """WhisperRateLimiter paces requests past RPM and _call_with_retry_after parses Groq 413 try-again duration."""
+    import httpx
+    from groq import APIError
+    from agents.transcription import WhisperRateLimiter, _call_with_retry_after, _parse_wait_from_error_message
+
+    assert _parse_wait_from_error_message("Please try again in 1m12.5s.") == pytest.approx(72.5)
+    assert _parse_wait_from_error_message("Please try again in 3.25s.") == pytest.approx(3.25)
+
+    limiter = WhisperRateLimiter(rpm=2, asph=1800, max_wait_seconds=10.0)
+    sleeps = []
+
+    def fake_sleep(s):
+        sleeps.append(s)
+        limiter._req_timestamps.clear()  # advance window so next loop acquires slot
+
+    with patch("agents.transcription.time.sleep", side_effect=fake_sleep):
+        limiter.acquire()
+        limiter.acquire()
+        limiter.acquire()  # 3rd call hits rpm=2 and waits
+
+    assert len(sleeps) == 1
+    assert sleeps[0] == 10.0
+
+    # Test 413 rate_limit_exceeded with "try again in 1.5s" triggers retry
+    req = httpx.Request("POST", "https://api.groq.com/openai/v1/audio/transcriptions")
+    resp = httpx.Response(413, request=req)
+    err = APIError("Please try again in 1.5s (code rate_limit_exceeded)", request=req, body=None)
+    err.status_code = 413
+
+    calls = 0
+
+    def flaky():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise err
+        return "ok"
+
+    retry_sleeps = []
+    with patch("agents.transcription.time.sleep", side_effect=lambda s: retry_sleeps.append(s)):
+        out = _call_with_retry_after(flaky, max_attempts=3)
+
+    assert out == "ok"
+    assert calls == 2
+    assert retry_sleeps == [1.5]
+
+
+
+
 
 
