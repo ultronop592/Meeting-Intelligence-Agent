@@ -1,6 +1,6 @@
 "use client";
 
-import { CheckCircle2 } from "lucide-react";
+import { Check, CheckCircle2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 export const WAVEFORM_BARS = [
@@ -186,6 +186,76 @@ export function ExtractionWaveform({ percent }: { percent: number }) {
           />
         );
       })}
+    </div>
+  );
+}
+
+export function StageStepper({
+  stage,
+  skippedExtract,
+}: {
+  stage: "preparing" | "uploading" | "done";
+  skippedExtract: boolean;
+}) {
+  const steps = [
+    {
+      id: "extract",
+      label: skippedExtract ? "Video kept" : "Extract audio",
+      state:
+        stage === "preparing"
+          ? "active"
+          : stage === "uploading" || stage === "done"
+            ? "done"
+            : "pending",
+    },
+    {
+      id: "upload",
+      label: "Upload",
+      state:
+        stage === "uploading" ? "active" : stage === "done" ? "done" : "pending",
+    },
+    {
+      id: "launch",
+      label: "Launch AI",
+      state: stage === "done" ? "done" : "pending",
+    },
+  ] as const;
+
+  return (
+    <div className="grid grid-cols-3 gap-2">
+      {steps.map((step, idx) => (
+        <div key={step.id} className="flex items-center gap-2 min-w-0">
+          <div
+            className={cn(
+              "flex h-5 w-5 shrink-0 items-center justify-center rounded-full border text-[10px] font-semibold transition-colors",
+              step.state === "done" &&
+                "border-emerald-500/60 bg-emerald-500/15 text-emerald-400",
+              step.state === "active" &&
+                "border-accent bg-accent/20 text-accent shadow-[0_0_10px_rgba(249,115,22,0.45)]",
+              step.state === "pending" &&
+                "border-border bg-surface text-text-tertiary"
+            )}
+          >
+            {step.state === "done" ? (
+              <Check className="h-3 w-3" />
+            ) : (
+              <span>{idx + 1}</span>
+            )}
+          </div>
+          <span
+            className={cn(
+              "truncate text-[11px] font-medium",
+              step.state === "active"
+                ? "text-foreground"
+                : step.state === "done"
+                  ? "text-text-secondary"
+                  : "text-text-tertiary"
+            )}
+          >
+            {step.label}
+          </span>
+        </div>
+      ))}
     </div>
   );
 }
