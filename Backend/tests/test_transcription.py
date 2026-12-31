@@ -180,7 +180,10 @@ def test_transcribe_in_chunks_merges_transcripts(tmp_path):
     with (
         patch("agents.transcription._ffmpeg_available", return_value=True),
         patch("agents.transcription._split_audio_with_ffmpeg", return_value=[chunk1, chunk2]),
-        patch("agents.transcription._call_whisper_api", side_effect=["Hello world", "Goodbye world"]),
+        patch(
+            "agents.transcription._call_whisper_api",
+            side_effect=lambda _client, path: "Hello world" if path == chunk1 else "Goodbye world",
+        ),
     ):
         result, _ = _transcribe_in_chunks(MagicMock(), audio_path)
 
@@ -200,7 +203,10 @@ def test_transcribe_in_chunks_skips_empty_chunks(tmp_path):
     with (
         patch("agents.transcription._ffmpeg_available", return_value=True),
         patch("agents.transcription._split_audio_with_ffmpeg", return_value=[chunk1, chunk2]),
-        patch("agents.transcription._call_whisper_api", side_effect=["Real transcript", ""]),
+        patch(
+            "agents.transcription._call_whisper_api",
+            side_effect=lambda _client, path: "Real transcript" if path == chunk1 else "",
+        ),
     ):
         result, _ = _transcribe_in_chunks(MagicMock(), audio_path)
 
