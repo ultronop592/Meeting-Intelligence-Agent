@@ -1,6 +1,7 @@
 "use client";
 
 import { CheckCircle2 } from "lucide-react";
+import { cn } from "@/lib/utils";
 
 export const WAVEFORM_BARS = [
   24, 42, 68, 36, 82, 54, 92, 46, 74, 30, 62, 88, 48, 70, 38, 84, 58, 96, 44,
@@ -81,6 +82,110 @@ export function ProgressRing({
           </>
         )}
       </div>
+    </div>
+  );
+}
+
+export function SpeedSparkline({
+  samples,
+  activePercent,
+}: {
+  samples: number[];
+  activePercent: number;
+}) {
+  const width = 320;
+  const height = 56;
+  const padX = 4;
+  const padY = 6;
+
+  const series = samples.length >= 2 ? samples : [0, Math.max(0.2, activePercent / 100)];
+  const maxVal = Math.max(...series, 1);
+
+  const coords = series.map((val, idx) => {
+    const x = padX + (idx / Math.max(1, series.length - 1)) * (width - padX * 2);
+    const y = height - padY - (val / maxVal) * (height - padY * 2);
+    return { x, y };
+  });
+
+  const linePath = coords
+    .map((p, i) => `${i === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
+    .join(" ");
+  const areaPath = `${linePath} L ${coords[coords.length - 1].x.toFixed(1)} ${height - padY} L ${coords[0].x.toFixed(1)} ${height - padY} Z`;
+  const lastPoint = coords[coords.length - 1];
+
+  return (
+    <svg
+      viewBox={`0 0 ${width} ${height}`}
+      className="h-14 w-full overflow-visible"
+      preserveAspectRatio="none"
+      aria-label="Live upload throughput graph"
+    >
+      <defs>
+        <linearGradient id="speedAreaGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="#f97316" stopOpacity="0.35" />
+          <stop offset="100%" stopColor="#f97316" stopOpacity="0.02" />
+        </linearGradient>
+      </defs>
+      {[0.25, 0.5, 0.75].map((ratio) => {
+        const y = padY + ratio * (height - padY * 2);
+        return (
+          <line
+            key={ratio}
+            x1={padX}
+            y1={y}
+            x2={width - padX}
+            y2={y}
+            stroke="currentColor"
+            strokeDasharray="3 4"
+            className="text-border/70"
+            strokeWidth="1"
+          />
+        );
+      })}
+      <path d={areaPath} fill="url(#speedAreaGrad)" />
+      <path
+        d={linePath}
+        fill="none"
+        stroke="#f97316"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <circle cx={lastPoint.x} cy={lastPoint.y} r="5" fill="#f97316" opacity="0.25" />
+      <circle cx={lastPoint.x} cy={lastPoint.y} r="2.75" fill="#fb923c" />
+    </svg>
+  );
+}
+
+export function ExtractionWaveform({ percent }: { percent: number }) {
+  const filledCount = Math.round((Math.max(0, Math.min(100, percent)) / 100) * WAVEFORM_BARS.length);
+
+  return (
+    <div
+      className="flex h-14 w-full items-end justify-between gap-[3px] px-1"
+      aria-label="Audio extraction waveform progress"
+    >
+      {WAVEFORM_BARS.map((barHeight, idx) => {
+        const isFilled = idx < filledCount;
+        const isLeading = idx === filledCount;
+        return (
+          <span
+            key={idx}
+            className={cn(
+              "w-full rounded-full transition-all duration-300",
+              isFilled
+                ? "bg-gradient-to-t from-accent-strong to-orange-400"
+                : isLeading
+                  ? "bg-accent/70 animate-pulse"
+                  : "bg-border/70"
+            )}
+            style={{
+              height: `${Math.max(18, barHeight)}%`,
+              opacity: isFilled ? 1 : isLeading ? 0.9 : 0.45,
+            }}
+          />
+        );
+      })}
     </div>
   );
 }
